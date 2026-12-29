@@ -153,3 +153,19 @@ pack_deb() {
 }
 
 pack_deb
+
+# Manifest asset consumed by K90 Control's latest-release lookup.
+python3 - "$OUT" "$VERSION" "$PACKAGE" <<'PY'
+import hashlib, json, os, sys
+out, version, package = sys.argv[1:4]
+arch = 'iphoneos-arm64'
+name = f'{package}_{version}_{arch}.deb'
+path = os.path.join(out, name)
+manifest = {
+    'version': version, 'package': package, 'architecture': arch, 'name': name,
+    'url': f'https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v{version}/{name}',
+    'size': os.path.getsize(path),
+    'sha256': hashlib.sha256(open(path, 'rb').read()).hexdigest(),
+}
+open(os.path.join(out, 'appleauth.json'), 'w').write(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
+PY
