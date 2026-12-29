@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "com.annibale.appleauth"
-VERSION = "0.7.0-k90.2"
+VERSION = "0.7.0-k90.3"
 ARCH = "iphoneos-arm64"
 DEB_NAME = f"{PACKAGE}_{VERSION}_{ARCH}.deb"
 DEB = ROOT / "out" / DEB_NAME

@@ -1227,8 +1227,12 @@ static pthread_mutex_t g_aa_renew_mu = PTHREAD_MUTEX_INITIALIZER;
 // Under the mutex, for each account: when it was last renewed (monotonic ms), and how many further
 // requests have been answered from that since.
 static NSMutableDictionary<NSString*, NSArray<NSNumber*>*>* g_aa_renewed = nil;
-constexpr int64_t kRenewFreshMs = 60000;
-constexpr long long kRenewFreshAnswers = 5;  // more, and somebody retries in a loop: that gets "rejected"
+// Native accountsd does not re-authenticate on a one-minute timer. On K90 the
+// background Find My / iCloud clients keep asking; a 60s window made accountsd
+// perform a full Apple Account sign-in every minute and eventually triggered
+// Apple's password re-verification alert. Keep cached renewals for 6 hours and
+// never report "rejected" to background callers inside that window.
+constexpr int64_t kRenewFreshMs = 6LL * 60LL * 60LL * 1000LL;
 
 static NSString* acct_ident(id account) {
   if (!account || ![account respondsToSelector:sel_registerName("identifier")]) return nil;
@@ -1263,10 +1267,11 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
                         : (([cname isKindOfClass:[NSString class]] && cname.length > 0) ? [cname copy] : @"unknown");
     const char* cstr = clientTag.UTF8String ?: "unknown";
     // On-demand Find My daemons (findmydeviced / findmylocated / searchpartyd; fmflocatord is
-    // disabled upstream by fwprep #4768) lack APNs / Find My hardware support on iDroid and can
-    // spam renewCredentialsForAccount: with ShouldForce=YES.
+    // disabled by iDroid fwprep #4768, but K90 keeps the stock iOS daemon running) lack APNs /
+    // Find My hardware support on iDroid and spam renewCredentialsForAccount: with ShouldForce=YES.
     bool is_findmy_daemon = (strstr(cstr, "findmy") != nullptr ||
-                             strstr(cstr, "searchpartyd") != nullptr);
+                             strstr(cstr, "searchpartyd") != nullptr ||
+                             strstr(cstr, "fmflocator") != nullptr);
     bool is_interactive = (strstr(cstr, "Preferences") != nullptr ||
                            strstr(cstr, "Setup") != nullptr ||
                            strstr(cstr, "PurpleBuddy") != nullptr);
@@ -1294,13 +1299,14 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
         static std::atomic<uint32_t> s_bg_drop{0};
         uint32_t n = s_bg_drop.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 5 || (n % 100) == 0) {
-          logf("ACD renewCredentials answered from the last renewal #%u client=%s type=%s",
-               n, cstr, acctType.UTF8String ?: "?");
+          logf("ACD renewCredentials answered from the last renewal #%u client=%s type=%s answers=%lld",
+               n, cstr, acctType.UTF8String ?: "?", answers);
         }
         if (comp) {
           void (^cb)(NSNumber*, NSError*) = comp;
-          // ACAccountCredentialRenewResultRenewed: this account's were, just now. Rejected (1) backs off.
-          cb(@(answers <= kRenewFreshAnswers ? 0 : 1), nil);
+          // ACAccountCredentialRenewResultRenewed. Do not answer Rejected (1): clients treat that
+          // as invalid credentials and retry, which used to feed the next sign-in storm.
+          cb(@0, nil);
         }
         return;
       }
@@ -5947,6 +5953,11 @@ void install_all_hooks() {
     int kc_update_hooks = 0;
     kc_update_hooks += hook_method("ACDKeychainManager", "_keychainLock_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:", true, (IMP)hook_acd_mgr_set, (IMP*)&orig_acd_mgr_set);
     kc_update_hooks += hook_method("ACDKeychainManager", "_keychainLock_updateItem:existingPassword:forServiceName:username:accessGroup:accessibility:options:error:", true, (IMP)hook_acd_mgr_update26, (IMP*)&orig_acd_mgr_update26);
+    if (kc_update_hooks == 0) {
+      // On iOS 26.6.2 the 23G90 AccountsDaemon exposes this update selector on the
+      // instance side; keep the class-method lookup first for iOS 27 compatibility.
+      kc_update_hooks += hook_method("ACDKeychainManager", "_keychainLock_updateItem:existingPassword:forServiceName:username:accessGroup:accessibility:options:error:", false, (IMP)hook_acd_mgr_update26, (IMP*)&orig_acd_mgr_update26);
+    }
     added += kc_update_hooks;
     static bool s_logged_missing_kc_update = false;
     if (!kc_update_hooks && !s_logged_missing_kc_update) {
