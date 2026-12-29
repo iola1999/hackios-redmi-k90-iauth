@@ -43,10 +43,19 @@ static int (*orig_bootstrap_look_up)(uint32_t, const char *, uint32_t *) = NULL;
 static int (*orig_bootstrap_look_up2)(uint32_t, const char *, uint32_t *, pid_t, uint64_t) = NULL;
 static void *(*orig_xpc_create_mach)(const char *, void *, uint64_t) = NULL;
 
-static bool is_fairplay_service_name(const char *name) {
+bool is_fairplay_service_name(const char *name) {
   if (!name) return false;
-  return strncmp(name, "com.apple.fairplayd", 19) == 0 ||
-         strncmp(name, "com.apple.fpsd", 14) == 0;
+  static const char kFairplayd[] = "com.apple.fairplayd";
+  static const char kFpsd[] = "com.apple.fpsd";
+  if (strncmp(name, kFairplayd, sizeof(kFairplayd) - 1) == 0) {
+    char next = name[sizeof(kFairplayd) - 1];
+    return next == '\0' || next == '.';
+  }
+  if (strncmp(name, kFpsd, sizeof(kFpsd) - 1) == 0) {
+    char next = name[sizeof(kFpsd) - 1];
+    return next == '\0' || next == '.';
+  }
+  return false;
 }
 
 // --- Keychain akpu -> cku ---

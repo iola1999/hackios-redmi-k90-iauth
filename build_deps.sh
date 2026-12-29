@@ -9,15 +9,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 DEPS="$DIR/deps"
 BUILD="$DIR/build/deps"
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
-SDK_MAJOR="${SDK_VER%%.*}"
-if [ -z "${IOS_MIN_VER:-}" ]; then
-  if [ "$SDK_MAJOR" -ge 27 ] 2>/dev/null; then
-    IOS_MIN_VER="27.0"
-  else
-    IOS_MIN_VER="${SDK_MAJOR}.0"
-  fi
-fi
+IOS_MIN_VER="${IOS_MIN_VER:-26.0}"
 CC="$(xcrun --sdk iphoneos -f clang)"
 CXX="$(xcrun --sdk iphoneos -f clang++)"
 AR="$(xcrun --sdk iphoneos -f ar)"
@@ -28,7 +20,14 @@ if [ ! -d "$DEPS/mbedtls-3.6.2/library" ] || [ ! -d "$DEPS/apple-auth/src" ] || 
   "$DIR/fetch_deps.sh"
 fi
 
+# Cached objects are only valid for the deployment target they were built for.
+STAMP="$BUILD/.ios-min-ver"
+if [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null || true)" != "$IOS_MIN_VER" ]; then
+  echo "==> IOS_MIN_VER changed; rebuilding cached iOS dependencies for $IOS_MIN_VER"
+  rm -rf "$BUILD/obj" "$BUILD/lib" "$BUILD/include/unicorn"
+fi
 mkdir -p "$BUILD/obj/mbedtls" "$BUILD/obj/apple_auth" "$BUILD/include/apple_auth" "$BUILD/lib"
+printf '%s\n' "$IOS_MIN_VER" > "$STAMP"
 
 # 1. Static export.h for apple-auth
 cat > "$BUILD/include/apple_auth/export.h" <<'EOF'

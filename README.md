@@ -1,5 +1,7 @@
 # Apple Account, iCloud & App Store Compatibility for iDroid
 
+> **K90 fork:** This branch builds `com.annibale.appleauth` — **HackiOS Apple Auth（K90）** `0.7.0-k90.1` — for HackiOS on REDMI K90 (iOS 26.6.2 / 23G90) as a Rootless (`iphoneos-arm64`) package installed under `/var/jb`. `./build.sh` uses the local iPhoneOS SDK with an iOS 26.0 minimum deployment target and produces only `out/com.annibale.appleauth_<version>_iphoneos-arm64.deb`. The upstream `site/`, `repo/`, and `.github/workflows/` iauth.cc/RootHide publishing flow is retained for reference only and does not participate in K90 fork builds or releases. The upstream iDroid descriptions and iauth.cc guides below remain reference material for the shared runtime.
+
 `dev.idroid.ext.appleauth` is an add-on `.deb` package for **iDroid** (`iOS 27.2.1` on arm64 Android) that enables standalone Apple Account, iCloud, and App Store support directly on device—with no tethered Mac required.
 
 **Step-by-step guides and troubleshooting:** [iauth.cc](https://iauth.cc/) · [中文教程](https://iauth.cc/zh/)
@@ -49,29 +51,20 @@
 
 ### Option 2: Install a `.deb` Package Manually
 
-1. Download the latest package for your bootstrap from [GitHub Releases](https://github.com/tiann/iauth/releases) (or build it from source—see Option 3):
+1. Take the Rootless package `com.annibale.appleauth_<version>_iphoneos-arm64.deb` from the K90 fork release, or build it from source (see Option 3).
+2. Install it into the Rootless bootstrap (for example `dpkg -i` as root after installing ElleKit).
+3. Restart HackiOS so the Apple Auth services and compatibility hooks start cleanly.
 
-   | Bootstrap | Package |
-   | --- | --- |
-   | RootHide | `dev.idroid.ext.appleauth_<version>_iphoneos-arm64e.deb` |
-   | Rootless | `dev.idroid.ext.appleauth_<version>_iphoneos-arm64.deb` |
-2. Open it in **Irisin** inside iDroid, or run `dpkg -i` as root after installing ElleKit.
-3. **Restart iDroid**.
+### Option 3: Build from Source
 
-### Option 3: Build from Source & Deploy via `adb`
-
-Requires macOS with Xcode iOS SDK, `cmake`, `git`, `curl`, `python3`, and `adb`:
+Requires macOS with Xcode iOS SDK, `cmake`, `git`, `curl`, and `python3`:
 
 ```sh
-# Build both .deb packages (automatically fetches verified dependencies)
+# Build the Rootless .deb (automatically fetches verified dependencies)
 ./build.sh
-
-# Build and deploy the matching one to a connected Android device running iDroid
-# (ElleKit must already be installed there)
-ANDROID_SERIAL=<device-serial> ./deploy.sh --build
 ```
 
-The built packages are output to `out/dev.idroid.ext.appleauth_<version>_iphoneos-{arm64,arm64e}.deb`.
+The built package is output to `out/com.annibale.appleauth_<version>_iphoneos-arm64.deb`. `IOS_MIN_VER` defaults to `26.0`; override it only when targeting another deployment target. The upstream `deploy.sh` is an adb/iDroid script and is not used by the K90 fork.
 
 ---
 
@@ -128,7 +121,7 @@ The paths below are inside the bootstrap. On **RootHide** a terminal in the iOS 
   - `/tmp/auth-compat.log` — Compatibility layer trace log
 - **Run built-in self-test**: Create `/tmp/.run-auth-selftest` before booting iDroid; after startup, inspect `/tmp/auth-selftest.log`.
 - **Reset local auth state**: Remove files under `/var/db/idroid-auth/` and restart iDroid to reprovision a fresh device identity.
-- **Uninstall**: Remove `dev.idroid.ext.appleauth` via **Irisin** or `dpkg -r dev.idroid.ext.appleauth`, then restart iDroid.
+- **Uninstall**: Remove `com.annibale.appleauth` via your package manager or `dpkg -r com.annibale.appleauth`, then restart HackiOS.
 
 ---
 

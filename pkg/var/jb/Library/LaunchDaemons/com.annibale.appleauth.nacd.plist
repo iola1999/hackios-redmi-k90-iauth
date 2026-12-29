@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>dev.idroid.ext.nacd</string>
+	<string>com.annibale.appleauth.nacd</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/var/jb/usr/libexec/idroid-nacd</string>

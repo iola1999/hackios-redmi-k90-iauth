@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>dev.idroid.ext.anisetted</string>
+	<string>com.annibale.appleauth.anisetted</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/var/jb/usr/libexec/idroid-anisetted</string>

@@ -22,6 +22,7 @@
 			<string>Music</string>
 			<string>MobileStore</string>
 			<string>PurpleBuddy</string>
+			<string>Setup</string>
 			<string>akd</string>
 			<string>accountsd</string>
 			<string>appleaccountd</string>
@@ -42,6 +43,8 @@
 			<string>weatherd</string>
 			<string>WeatherWidget</string>
 		</array>
+		<key>Mode</key>
+		<string>Any</string>
 	</dict>
 </dict>
 </plist>

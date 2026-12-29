@@ -28,6 +28,7 @@
 #include <netinet/in.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <ptrauth.h>
 #include <pthread.h>
 #include <string>
 #include <sys/socket.h>
@@ -1504,11 +1505,21 @@ static void hook_ak_add_prov_udid_hdr(id self, SEL _cmd) {
 }
 
 static void (*orig_ak_add_serial_hdr)(id, SEL) = nullptr;
-static void hook_ak_add_serial_hdr(id self, SEL _cmd) {
-  if (orig_ak_add_serial_hdr) orig_ak_add_serial_hdr(self, _cmd);
+static void (*orig_ak_add_device_serial_hdr)(id, SEL) = nullptr;
+static void align_ak_serial_header(id self) {
   if ([self isKindOfClass:[NSMutableURLRequest class]]) {
     apply_gsa_identity_to_mreq((NSMutableURLRequest*)self, nil, "ak_addSerial");
   }
+}
+static void hook_ak_add_serial_hdr(id self, SEL _cmd) {
+  if (orig_ak_add_serial_hdr) orig_ak_add_serial_hdr(self, _cmd);
+  align_ak_serial_header(self);
+}
+// AuthKit on iOS 26.6.2 (23G90) names this selector ak_addDeviceSerialNumberHeader; the
+// iOS 27 name is kept above and both are hooked when present.
+static void hook_ak_add_device_serial_hdr(id self, SEL _cmd) {
+  if (orig_ak_add_device_serial_hdr) orig_ak_add_device_serial_hdr(self, _cmd);
+  align_ak_serial_header(self);
 }
 
 static void (*orig_aa_add_devid_hdr)(id, SEL) = nullptr;
@@ -1901,10 +1912,25 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
 static BOOL (*orig_mad_should_hactivate)(id, SEL) = nullptr;
 static BOOL hook_mad_should_hactivate(id, SEL) { return YES; }
 
+// Whether an existing IMP was installed from the named dylib. K90 injects
+// libannibale-mad.dylib into mobileactivationd before the tweak loader runs, so the
+// activation-state methods can already belong to that library when this dylib loads.
+static bool imp_comes_from_image(IMP imp, const char* needle) {
+  if (!imp || !needle) return false;
+  uintptr_t addr = (uintptr_t)imp;
+#if __has_feature(ptrauth_calls)
+  addr = (uintptr_t)ptrauth_strip(imp, ptrauth_key_function_pointer);
+#endif
+  Dl_info info{};
+  if (!dladdr((const void*)addr, &info) || !info.dli_fname) return false;
+  return strstr(info.dli_fname, needle) != nullptr;
+}
+
 static void (*orig_mad_get_state)(id, SEL, void (^)(id, id)) = nullptr;
 static void hook_mad_get_state(id self, SEL _cmd, void (^completion)(id, id)) {
   if (!orig_mad_get_state) {
-    if (completion) completion(@"Activated", nil);
+    // The XPC getter answers one dictionary entry; keep that shape even without an original.
+    if (completion) completion(@{ @"ActivationState" : @"Activated" }, nil);
     return;
   }
   if (!completion) {
@@ -1926,10 +1952,10 @@ static void hook_mad_get_state(id self, SEL _cmd, void (^completion)(id, id)) {
       return;
     }
     if ([state isKindOfClass:[NSString class]]) {
-      cb(@"Activated", nil);
+      cb(@{ @"ActivationState" : @"Activated" }, nil);
       return;
     }
-    cb(state ?: @"Activated", state ? err : nil);
+    cb(state ?: @{ @"ActivationState" : @"Activated" }, state ? err : nil);
   });
 }
 
@@ -1978,6 +2004,18 @@ static BOOL hook_acd_mgr_add(id self, SEL _cmd, id item, id svc, id user, id grp
 static BOOL (*orig_acd_mgr_set)(id, SEL, id, id, id, id, id, BOOL, BOOL, id, NSError* __autoreleasing*) = nullptr;
 static BOOL hook_acd_mgr_set(id self, SEL _cmd, id item, id svc, id user, id grp, id acc, BOOL syncable, BOOL, id opts, NSError* __autoreleasing* err) {
   return orig_acd_mgr_set ? orig_acd_mgr_set(self, _cmd, item, svc, user, grp, remap_accessibility_obj(acc), syncable, NO, remap_kc_options(opts), err) : NO;
+}
+
+// iOS 26.6.2 (23G90) names this update path _keychainLock_updateItem:existingPassword:...
+// with a void return, instead of the iOS 27 _keychainLock_setItem:... selector.
+static void (*orig_acd_mgr_update26)(id, SEL, id, id, id, id, id, id, id, NSError* __autoreleasing*) = nullptr;
+static void hook_acd_mgr_update26(id self, SEL _cmd, id item, id existingPassword, id svc,
+                                   id user, id grp, id acc, id opts,
+                                   NSError* __autoreleasing* err) {
+  if (orig_acd_mgr_update26) {
+    orig_acd_mgr_update26(self, _cmd, item, existingPassword, svc, user, grp,
+                          remap_accessibility_obj(acc), remap_kc_options(opts), err);
+  }
 }
 
 static void (*orig_cdpd_handle_state)(id, SEL, id, id, void (^)(BOOL, BOOL, NSError*)) = nullptr;
@@ -5223,7 +5261,7 @@ __attribute__((ns_returns_retained))
 static id hook_fp_xpc_init_mach(__attribute__((ns_consumed)) id self, SEL _cmd,
                                 id serviceName, NSUInteger options) {
   const char* svc = [serviceName isKindOfClass:[NSString class]] ? [(NSString*)serviceName UTF8String] : nullptr;
-  if (svc && (strncmp(svc, "com.apple.fairplayd", 19) == 0 || strncmp(svc, "com.apple.fpsd", 14) == 0)) {
+  if (svc && is_fairplay_service_name(svc)) {
     Class listenerCls = objc_getClass("NSXPCListener");
     SEL s_anon = sel_registerName("anonymousListener");
     SEL s_ep = sel_registerName("endpoint");
@@ -5738,6 +5776,19 @@ void install_all_hooks() {
   int added = 0;
 
   if (g_is_mad) {
+    // K90 injects libannibale-mad.dylib into mobileactivationd before the tweak loader opens
+    // this dylib; its answers are what the rest of the boot expects, so keep them in place.
+    Class dev_cls = objc_getClass("DeviceType");
+    Method dev_m = dev_cls ? class_getInstanceMethod(dev_cls, sel_registerName("should_hactivate")) : nullptr;
+    Class mad_cls = objc_getClass("MobileActivationDaemon");
+    Method state_m = mad_cls ? class_getInstanceMethod(mad_cls, sel_registerName("getActivationStateWithCompletionBlock:")) : nullptr;
+    bool mad_owned = (dev_m && imp_comes_from_image(method_getImplementation(dev_m), "libannibale-mad")) ||
+                     (state_m && imp_comes_from_image(method_getImplementation(state_m), "libannibale-mad"));
+    if (mad_owned) {
+      logf("K90 libannibale-mad already owns mobileactivationd activation state; MAD hooks skipped");
+      pthread_mutex_unlock(&g_hook_mu);
+      return;
+    }
     added += hook_method("DeviceType", "should_hactivate", false, (IMP)hook_mad_should_hactivate, (IMP*)&orig_mad_should_hactivate);
     added += hook_method("MobileActivationDaemon", "getActivationStateWithCompletionBlock:", false, (IMP)hook_mad_get_state, (IMP*)&orig_mad_get_state);
     pthread_mutex_unlock(&g_hook_mu);
@@ -5798,7 +5849,14 @@ void install_all_hooks() {
     added += hook_method("NSMutableURLRequest", "ak_addClientInfoHeader", false, (IMP)hook_ak_add_client_info_hdr, (IMP*)&orig_ak_add_client_info_hdr);
     added += hook_method("NSMutableURLRequest", "ak_addDeviceUDIDHeader", false, (IMP)hook_ak_add_device_udid_hdr, (IMP*)&orig_ak_add_device_udid_hdr);
     added += hook_method("NSMutableURLRequest", "ak_addProvisioningUDIDHeader", false, (IMP)hook_ak_add_prov_udid_hdr, (IMP*)&orig_ak_add_prov_udid_hdr);
-    added += hook_method("NSMutableURLRequest", "ak_addSerialNumberHeader", false, (IMP)hook_ak_add_serial_hdr, (IMP*)&orig_ak_add_serial_hdr);
+    int serial_hdr_hooks = 0;
+    serial_hdr_hooks += hook_method("NSMutableURLRequest", "ak_addSerialNumberHeader", false, (IMP)hook_ak_add_serial_hdr, (IMP*)&orig_ak_add_serial_hdr);
+    serial_hdr_hooks += hook_method("NSMutableURLRequest", "ak_addDeviceSerialNumberHeader", false, (IMP)hook_ak_add_device_serial_hdr, (IMP*)&orig_ak_add_device_serial_hdr);
+    static bool s_logged_missing_serial_hdr = false;
+    if (!serial_hdr_hooks && !s_logged_missing_serial_hdr) {
+      s_logged_missing_serial_hdr = true;
+      logf("compat: NSMutableURLRequest serial-number header hook unavailable on this OS");
+    }
 
     added += hook_method("AKAbsintheSigner", "signatureForURLRequest:", false, (IMP)hook_ak_absinthe_sig_req, (IMP*)&orig_ak_absinthe_sig_req);
     added += hook_method("AKAbsintheSigner", "signatureForURLRequest:completionHandler:", false, (IMP)hook_ak_absinthe_sig_req_comp, (IMP*)&orig_ak_absinthe_sig_req_comp);
@@ -5850,7 +5908,15 @@ void install_all_hooks() {
     added += hook_method("ACDKeychain", "addItemWithServiceName:username:accessGroup:passwordData:options:error:", true, (IMP)hook_acd_kc_add, (IMP*)&orig_acd_kc_add);
     added += hook_method("ACDKeychain", "updateItemForServiceName:username:accessGroup:newValues:options:error:", true, (IMP)hook_acd_kc_update, (IMP*)&orig_acd_kc_update);
     added += hook_method("ACDKeychainManager", "_keychainLock_addItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:error:", true, (IMP)hook_acd_mgr_add, (IMP*)&orig_acd_mgr_add);
-    added += hook_method("ACDKeychainManager", "_keychainLock_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:", true, (IMP)hook_acd_mgr_set, (IMP*)&orig_acd_mgr_set);
+    int kc_update_hooks = 0;
+    kc_update_hooks += hook_method("ACDKeychainManager", "_keychainLock_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:", true, (IMP)hook_acd_mgr_set, (IMP*)&orig_acd_mgr_set);
+    kc_update_hooks += hook_method("ACDKeychainManager", "_keychainLock_updateItem:existingPassword:forServiceName:username:accessGroup:accessibility:options:error:", true, (IMP)hook_acd_mgr_update26, (IMP*)&orig_acd_mgr_update26);
+    added += kc_update_hooks;
+    static bool s_logged_missing_kc_update = false;
+    if (!kc_update_hooks && !s_logged_missing_kc_update) {
+      s_logged_missing_kc_update = true;
+      logf("compat: ACDKeychainManager keychain update hook unavailable on this OS");
+    }
   }
 
   if (g_is_cdpd) {

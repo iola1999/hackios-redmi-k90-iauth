@@ -1154,7 +1154,7 @@ typedef void (^IDroidFilePickHandler)(NSURL *url);
 - (void)handleURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
   for (UIOpenURLContext *context in URLContexts) {
     NSURL *url = context.URL;
-    if ([url.scheme.lowercaseString isEqualToString:@"idroidappleauth"]) {
+    if ([url.scheme.lowercaseString isEqualToString:@"com.annibale.appleauth.fpauth"]) {
       [self.controller presentFilePicker];
       break;
     }

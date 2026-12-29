@@ -4,23 +4,17 @@ set -eu
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
-SDK_MAJOR="${SDK_VER%%.*}"
-if [ -z "${IOS_MIN_VER:-}" ]; then
-  if [ "$SDK_MAJOR" -ge 27 ] 2>/dev/null; then
-    IOS_MIN_VER="27.0"
-  else
-    IOS_MIN_VER="${SDK_MAJOR}.0"
-  fi
-fi
+IOS_MIN_VER="${IOS_MIN_VER:-26.0}"
+export IOS_MIN_VER
+PACKAGE="$(sed -n 's/^Package:[[:space:]]*//p' "$DIR/DEBIAN/control" | head -n1)"
 VERSION="$(sed -n 's/^Version:[[:space:]]*//p' "$DIR/DEBIAN/control" | head -n1)"
-if [ -z "$VERSION" ]; then
-  echo "error: failed to read Version from $DIR/DEBIAN/control" >&2
+if [ -z "$PACKAGE" ] || [ -z "$VERSION" ]; then
+  echo "error: failed to read Package/Version from $DIR/DEBIAN/control" >&2
   exit 1
 fi
 OUT="$DIR/out"
-# The files of both packages, by their path under the bootstrap's root. The binaries find
-# that root at run time (src/jbroot.h), so they are compiled once.
+# The K90 package is Rootless only: every payload path lives under /var/jb, and the
+# binaries find that root at run time (src/jbroot.h).
 PAYLOAD="$OUT/payload"
 
 # Ensure MbedTLS + apple-auth static libs are built
@@ -108,9 +102,9 @@ plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Info.plist"
 plutil -replace CFBundleVersion -string "$VERSION" "$APP/Info.plist"
 chmod 0755 "$APP/AppleAuthImporter"
 find "$APP" -type f -name '*.png' -exec chmod 0644 {} +
-codesign -f -s - "$APP"
 find "$PAYLOAD" -type d -exec chmod 0755 {} +
 find "$PAYLOAD/Library" -type f -exec chmod 0644 {} +
+find "$PAYLOAD/Applications" -type f ! -path "$APP/AppleAuthImporter" -exec chmod 0644 {} +
 chmod 0644 "$PAYLOAD/usr/lib/TweakInject/AuthCompat.plist"
 chmod 0755 \
   "$PAYLOAD/usr/libexec/idroid-anisetted" \
@@ -118,31 +112,35 @@ chmod 0755 \
   "$PAYLOAD/usr/libexec/idroid-fairplayd" \
   "$PAYLOAD/usr/libexec/idroid-auth-selftest" \
   "$PAYLOAD/usr/lib/TweakInject/AuthCompat.dylib"
+codesign -f -s - "$APP"
 
 plutil -lint \
-  "$PAYLOAD/Library/LaunchDaemons/dev.idroid.ext.anisetted.plist" \
-  "$PAYLOAD/Library/LaunchDaemons/dev.idroid.ext.nacd.plist" \
-  "$PAYLOAD/Library/LaunchDaemons/dev.idroid.ext.fairplayd.plist" \
+  "$PAYLOAD/Library/LaunchDaemons/com.annibale.appleauth.anisetted.plist" \
+  "$PAYLOAD/Library/LaunchDaemons/com.annibale.appleauth.nacd.plist" \
+  "$PAYLOAD/Library/LaunchDaemons/com.annibale.appleauth.fairplayd.plist" \
   "$PAYLOAD/usr/lib/TweakInject/AuthCompat.plist" \
   "$APP/Info.plist"
 
-# pack_deb <architecture> <root>: one .deb with the payload installed under <root>.
+# pack_deb: one Rootless .deb with the payload installed under /var/jb.
 pack_deb() {
-  arch="$1"
-  root="$2"
-  work="$OUT/$arch"
-  deb="$OUT/dev.idroid.ext.appleauth_${VERSION}_${arch}.deb"
+  arch="iphoneos-arm64"
+  work="$OUT/package"
+  deb="$OUT/${PACKAGE}_${VERSION}_${arch}.deb"
 
-  mkdir -p "$work/stage$root" "$work/control"
-  cp -R "$PAYLOAD/." "$work/stage$root/"
-  # The plists in pkg/ hold rootless paths. A RootHide package names files as they are
-  # inside its root, and the bootstrap puts the root in front when it loads a job.
-  for plist in "$work/stage$root"/Library/LaunchDaemons/*.plist; do
-    sed "s#/var/jb/#$root/#g" "$plist" > "$work/plist"
-    cat "$work/plist" > "$plist"
-    plutil -lint "$plist"
-  done
+  rm -rf "$work"
+  mkdir -p "$work/stage/var/jb" "$work/control"
+  cp -R "$PAYLOAD/." "$work/stage/var/jb/"
   find "$work/stage" -type d -exec chmod 0755 {} +
+  find "$work/stage/var/jb/Library" -type f -exec chmod 0644 {} +
+  find "$work/stage/var/jb/Applications" -type f ! -name 'AppleAuthImporter' -exec chmod 0644 {} +
+  chmod 0644 "$work/stage/var/jb/usr/lib/TweakInject/AuthCompat.plist"
+  chmod 0755 \
+    "$work/stage/var/jb/usr/libexec/idroid-anisetted" \
+    "$work/stage/var/jb/usr/libexec/idroid-nacd" \
+    "$work/stage/var/jb/usr/libexec/idroid-fairplayd" \
+    "$work/stage/var/jb/usr/libexec/idroid-auth-selftest" \
+    "$work/stage/var/jb/usr/lib/TweakInject/AuthCompat.dylib" \
+    "$work/stage/var/jb/Applications/AppleAuthImporter.app/AppleAuthImporter"
 
   sed "s/^Architecture:.*/Architecture: $arch/" "$DIR/DEBIAN/control" > "$work/control/control"
   chmod 0644 "$work/control/control"
@@ -154,5 +152,4 @@ pack_deb() {
   python3 "$DIR/scripts/pack_deb.py" "$work/control.tar.gz" "$work/data.tar.gz" "$deb"
 }
 
-pack_deb iphoneos-arm64 /var/jb  # rootless
-pack_deb iphoneos-arm64e ""      # RootHide
+pack_deb

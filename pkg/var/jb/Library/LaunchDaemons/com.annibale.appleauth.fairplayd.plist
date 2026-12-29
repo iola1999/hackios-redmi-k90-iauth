@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>dev.idroid.ext.fairplayd</string>
+	<string>com.annibale.appleauth.fairplayd</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/var/jb/usr/libexec/idroid-fairplayd</string>

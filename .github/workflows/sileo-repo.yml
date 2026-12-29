@@ -35,6 +35,8 @@ concurrency:
 
 jobs:
   build:
+    # Upstream iauth.cc/RootHide publication; not used by the K90 fork.
+    if: github.repository == 'tiann/iauth'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -178,6 +180,7 @@ jobs:
 
   deploy:
     needs: build
+    if: github.repository == 'tiann/iauth'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

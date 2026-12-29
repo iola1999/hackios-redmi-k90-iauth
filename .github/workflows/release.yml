@@ -22,6 +22,8 @@ permissions:
 
 jobs:
   build:
+    # Upstream iauth.cc/RootHide release flow; the K90 fork publishes its Rootless .deb separately.
+    if: github.repository == 'tiann/iauth'
     runs-on: macos-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -177,7 +179,7 @@ jobs:
 
   publish-sileo:
     needs: build
-    if: needs.build.outputs.should_publish == 'true'
+    if: github.repository == 'tiann/iauth' && needs.build.outputs.should_publish == 'true'
     uses: ./.github/workflows/sileo-repo.yml
     with:
       include_prereleases: ${{ inputs.prerelease || false }}
