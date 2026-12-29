@@ -1,6 +1,6 @@
 Package: com.annibale.appleauth
 Name: HackiOS Apple Auth（K90）
-Version: 0.7.0-k90.1
+Version: 0.7.0-k90.2
 Architecture: iphoneos-arm64
 Depends: ellekit (>= 1.2)
 Maintainer: weishu <twsxtd@gmail.com>

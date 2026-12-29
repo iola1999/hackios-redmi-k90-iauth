@@ -177,25 +177,61 @@ typedef id (*objc_init1_fn_t)(__attribute__((ns_consumed)) id, SEL, id) __attrib
 
 // --- Plain POSIX HTTP client to 127.0.0.1:<port> ---
 
+static bool local_service_enabled(uint16_t port) {
+  const char* label = port == kDaemonPort ? "com.annibale.appleauth.anisetted" :
+                      port == kNacRelayPort ? "com.annibale.appleauth.nacd" : nullptr;
+  if (!label) return false;
+  if (access("/private/var/annibale-settings/jb.enabled", F_OK) != 0) return false;
+  int fd = open("/private/var/annibale-settings/jb-daemons.enabled",
+                O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return false;
+  char buf[4096];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+  for (char* line = buf; line != nullptr && *line != '\0'; ) {
+    char* next = strchr(line, '\n');
+    if (next) *next = '\0';
+    if (strcmp(line, label) == 0) return true;
+    line = next ? next + 1 : nullptr;
+  }
+  return false;
+}
+
 bool local_http_port(uint16_t port, const char* method, const char* path,
                      const char* content_type, const void* body, size_t body_len,
                      int* status_out, std::vector<uint8_t>& resp_out) {
   if (status_out) *status_out = 0;
   resp_out.clear();
 
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) return false;
-  struct timeval tv{35, 0};
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
   struct sockaddr_in sin{};
   sin.sin_family = AF_INET;
   sin.sin_port = htons(port);
   sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (connect(fd, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin)) != 0) {
+  const int64_t wait_start = monotonic_ms();
+  bool wait_checked = false;
+  bool wait_enabled = false;
+  int fd = -1;
+  for (;;) {
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct timeval tv{35, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(fd, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin)) == 0) break;
+    int err = errno;
     close(fd);
-    return false;
+    fd = -1;
+    if (!wait_checked) {
+      wait_checked = true;
+      wait_enabled = (port == kDaemonPort || port == kNacRelayPort) &&
+                     monotonic_ms() < 240000LL && local_service_enabled(port);
+      if (wait_enabled) logf("local port %u not ready, waiting", port);
+    }
+    if (!wait_enabled || err != ECONNREFUSED ||
+        monotonic_ms() - wait_start > 150000LL) return false;
+    usleep(250000);
   }
 
   char hdr[512];
