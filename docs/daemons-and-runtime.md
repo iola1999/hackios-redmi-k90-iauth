@@ -2,18 +2,20 @@
 
 `AuthCompat.dylib` talks to the local daemons (`idroid-anisetted`, `idroid-nacd`, `idroid-fairplayd`) over plain POSIX sockets so `NSURLSession` hooks never re-enter.
 
+All three daemons answer `403` to browser requests carrying `Origin`, a `Sec-Fetch-Site` other than `none`, or a non-loopback `Host` (`src/local_request_guard.h`), and cap concurrent in-flight connections at `16` (`503` when full).
+
 `<jbroot>` is the root of the bootstrap: `/var/jb` on rootless, a `.jbroot-*` directory on RootHide, where a terminal shows it as `/`. See [Bootstraps](architecture.md#bootstraps).
 
 ## `idroid-anisetted` HTTP API (`127.0.0.1:6969`)
 
 | Method & Path | Purpose |
 | --- | --- |
-| `GET /health` | Status, `apple_auth_version`, provisioning flags, `configurator_authenticated`, persistent `device_id`, `serial_number`, `hardware_hex` (40-hex), `store_guid` (12-hex), `routing_info`, and hit counters. |
+| `GET /health` | Status, `apple_auth_version`, `gsa_header_version`, provisioning flags, `configurator_authenticated`, persistent `device_id`, `serial_number`, `hardware_hex` (40-hex), `store_guid` (12-hex), `routing_info`, and hit counters. |
 | `GET /v1/anisette` (also `/`, `/anisette`, `/reprovision`) | Generates fresh GSA ADI `X-Apple-I-MD`, `X-Apple-I-MD-M`, `X-Apple-I-MD-RINFO`, `X-Apple-I-MD-LU`, timestamps, plus GSA-scoped `X-Idroid-GSA-Client-Info` and `X-Idroid-GSA-Device-Id`. Auto-provisions on first request. |
 | `POST /v1/erase` | Clears persisted GSA ADI profile. |
 | `GET /store` | Generates Store AMD (`X-Apple-AMD`, `X-Apple-AMD-M`, `X-Apple-AMD-RINFO`), auto-provisioning via `auth.itunes.apple.com/auth/v1/otp/1.5/finish` if needed. |
 | `POST /store/start`, `POST /store/finish?session_id=...`, `POST /store/erase` | Client-driven Store AMD provisioning session (`spim` -> `cpim` -> `settingInfo` + `transportKey`) used by `AMSAnisetteProvisionTask`. |
-| `GET /md?dsid=<dsid>`, `POST /md/start?dsid=...`, `POST /md/finish?dsid=...&session_id=...`, `DELETE /md?dsid=...` (or `/md/erase`) | Per-DSID Store V1 `X-Apple-MD` / `X-Apple-MD-M` provisioning and OTP generation. |
+| `GET /md?dsid=<dsid>`, `POST /md/start?dsid=...`, `POST /md/finish?dsid=...&session_id=...`, `DELETE /md?dsid=...` (or `POST /md/erase`) | Per-DSID Store V1 `X-Apple-MD` / `X-Apple-MD-M` provisioning and OTP generation. |
 | `GET /v1/kbsync?dsid=<dsid>[&hw=<hex>]` | Generates FairPlay-compatible `kbsync` packet for `<dsid>` bound to the 12-hex `store_guid` (`hardware6`, or optional explicit `hw`). |
 | `POST /v1/mescal-sign` (also `/sign`) | Signs raw request payload (or SHA-1 digest) with a live SAP-200 (`SapPlatform::macos`) session, returning raw binary signature bytes (`application/octet-stream`). |
 | `GET /v1/configurator/status` | Reports persisted Apple Configurator session state (`authenticated`, `dsid`, `pod`, `storefront`, `cookies`, `guid`, `hits`). |
@@ -36,10 +38,7 @@ CLI flags supported by `idroid-nacd`:
 
 ## `idroid-fairplayd` HTTP API (`127.0.0.1:6968`)
 
-Offline FairPlay decryption for App Store IPAs. The daemon does nothing until the user imports an authorization:
-a `.fpauth` exported from an Apple Silicon Mac (same Apple ID, with at least one iPhone/iPad app installed), or
-a 16-byte iPhone credential from ipadecrypt. Neither is part of the package. The passwordless local API is for
-the package's own `AuthCompat` hook; do not expose it beyond loopback.
+Offline FairPlay decryption for App Store IPAs. The daemon does nothing until the user imports an authorization: a `.fpauth` exported from an Apple Silicon Mac (same Apple ID, with at least one iPhone/iPad app installed), or a 16-byte iPhone credential from ipadecrypt. Neither is part of the package. The passwordless local API is for the package's own `AuthCompat` hook; do not expose it beyond loopback.
 
 | Method & Path | Purpose |
 | --- | --- |
@@ -52,18 +51,7 @@ the package's own `AuthCompat` hook; do not expose it beyond loopback.
 | `GET /v1/fairplay/verified?sha256=<hex>` | Returns `{ok, verified}` indicating whether a Mach-O executable's SHA-256 was just produced by an offline FairPlay decryption job (15-minute TTL, cleared by `erase`). Used by `AuthCompat.dylib` in `installd` so `MICodeSigningVerifier` accepts freshly decrypted binaries without weakening checks for other apps. |
 | `POST /v1/fairplay/asset/remove` | JSON `{id}`; drops that job and its file. Ready/failed jobs are also kept for up to 30 minutes of inactivity. |
 
-The home-screen **iAuth** app (`<jbroot>/Applications/AppleAuthImporter.app`,
-source `src/idroid_importer.m`) uses these same endpoints: it picks a `.fpauth` or 16-byte credential via an
-in-process local file browser (auto-detecting `.fpauth`/`IPATFPA1`/16-byte files under **On My iPhone**,
-`iAuth` `Documents`, `iDroidShare`, Downloads, and `<jbroot>/tmp`, with folder navigation, manual path input,
-and "Open in iAuth" support via `scene:openURLContexts:`) and POSTs its bytes, shows the status, and erases
-with the same API. Using an in-process browser avoids `UIDocumentPickerViewController`'s out-of-process
-`DocumentManager.Service` stalling on a full-screen blank view while `fileproviderd`/`bird` retries
-unsupported FPFS ACLs on iDroid.
-Its `Documents` folder is exposed to Files (`UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`).
-For CSRF protection, mutating endpoints accept only `application/octet-stream` for
-`/v1/fairplay/import` and `application/json` for the other POSTs (415 otherwise); the app and
-`AuthCompat` send those content types.
+The home-screen **iAuth** app (`<jbroot>/Applications/AppleAuthImporter.app`, source `src/idroid_importer.m`) uses these same endpoints: it picks a `.fpauth` or 16-byte credential via an in-process local file browser (auto-detecting `.fpauth`/`IPATFPA1`/16-byte files under **On My iPhone**, `iAuth` `Documents`, `iDroidShare`, Downloads, and `<jbroot>/tmp`, with folder navigation, manual path input, and "Open in iAuth" support via `scene:openURLContexts:`) and POSTs its bytes, shows the status, and erases with the same API. Using an in-process browser avoids `UIDocumentPickerViewController`'s out-of-process `DocumentManager.Service` stalling on a full-screen blank view while `fileproviderd`/`bird` retries unsupported FPFS ACLs on iDroid. Its `Documents` folder is exposed to Files (`UIFileSharingEnabled` / `LSSupportsOpeningDocumentsInPlace`). For CSRF protection, mutating endpoints accept only `application/octet-stream` for `/v1/fairplay/import` and `application/json` for the other POSTs (415 otherwise); the app and `AuthCompat` send those content types.
 
 CLI verbs of the same binary (they use the same state directory and do not need the HTTP server):
 - `idroid-fairplayd --state-dir DIR import <file> [--replace]`
@@ -78,7 +66,7 @@ How the App Store path uses it: `AuthCompat.dylib`'s `AppInstallDownloadTask` ho
 
 | Path (inside iOS guest) | Purpose |
 | --- | --- |
-| `<jbroot>/var/db/idroid-auth/identity.json` | Persistent device identity (`device_id`, `hardware_hex`, `local_user_hash`, `store_guid`, `routing_info`). |
+| `<jbroot>/var/db/idroid-auth/identity.json` | Persistent device identity (`schema_version`, `gsa_header_version`, `device_id`, `hardware_hex`, `local_user_hash`, `store_guid`, `routing_info`). When `gsa_header_version` advances on upgrade, `idroid-anisetted` keeps the device identity and Store/NAC/FairPlay state intact while discarding any stale `gsa_profile.bin` so the next request re-provisions GSA ADI cleanly. |
 | `<jbroot>/var/db/idroid-auth/gsa_profile.bin` | Provisioned GSA ADI profile. |
 | `<jbroot>/var/db/idroid-auth/store_profile.bin` | Provisioned Store AMD profile. |
 | `<jbroot>/var/db/idroid-auth/md_<dsid>.bin` | Provisioned per-DSID Store V1 MD profile(s). |

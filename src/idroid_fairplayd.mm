@@ -17,7 +17,10 @@
 // The daemon also has command-line verbs for the same operations so a user can import
 // a key without a UI: import, status, erase, decrypt.
 
+#define IDROID_FAIRPLAY_DOWNLOADER_IMPL 1
 #include "daemon_setup.h"
+#include "fairplay_download_private.h"
+#include "local_request_guard.h"
 
 #import <Foundation/Foundation.h>
 
@@ -64,10 +67,6 @@
 #ifndef IDROID_PKG_VERSION
 #define IDROID_PKG_VERSION "0.6.0"
 #endif
-
-@interface IDroidFairPlayDownloadDelegate : NSObject <NSURLSessionTaskDelegate>
-@property (nonatomic, assign) BOOL blockedRedirect;
-@end
 
 namespace {
 
@@ -136,11 +135,10 @@ void logf(const char* fmt, ...) {
 void log_open() {
   std::lock_guard<std::mutex> lk(g_log_mu);
   struct stat st{};
-  if (stat(log_path(), &st) == 0 && st.st_size >= kLogMaxBytes) {
+  if (lstat(log_path(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= kLogMaxBytes) {
     rename(log_path(), log_backup_path());
   }
-  g_log_fp = fopen(log_path(), "a");
-  if (g_log_fp) chmod(log_path(), 0644);
+  g_log_fp = idroid_open_log("/tmp/fairplayd.log");
 }
 
 void log_close() {
@@ -506,179 +504,24 @@ std::string hash_file_sha256(const std::string& path) {
   return hex_lower(digest.data(), digest.size());
 }
 
-bool is_ip_literal_or_local_host(NSString* host) {
-  if (!host.length) return true;
-  NSString* low = host.lowercaseString;
-  if ([low isEqualToString:@"localhost"] || [low hasSuffix:@".localhost"] ||
-      [low hasSuffix:@".local"] || [low hasSuffix:@".internal"]) {
-    return true;
-  }
-  const char* c = low.UTF8String;
-  if (!c) return true;
-  if (strchr(c, ':') != nullptr || c[0] == '[') return true;
-  struct in_addr v4{};
-  if (inet_aton(c, &v4) != 0) return true;
-  return false;
-}
-
-bool is_apple_cdn_host(NSString* host) {
-  if (!host.length) return false;
-  NSString* low = host.lowercaseString;
-  return [low hasSuffix:@".apple.com"] || [low hasSuffix:@".mzstatic.com"] ||
-         [low hasSuffix:@".cdn-apple.com"];
-}
-
 bool is_allowed_download_url(NSURL* url, bool is_redirect) {
-  if (!url) return false;
-  NSString* scheme = url.scheme.lowercaseString;
-  NSString* host = url.host.lowercaseString;
-  if (!scheme.length || !host.length) return false;
-  if (g_allow_insecure_url) {
-    return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
-  }
-  if (![scheme isEqualToString:@"https"]) return false;
-  if (is_ip_literal_or_local_host(host)) return false;
-  if (!is_redirect && !is_apple_cdn_host(host)) return false;
-  return true;
-}
-
-bool move_file_private(const char* src, const std::string& dst, std::string* error) {
-  unlink(dst.c_str());
-  if (rename(src, dst.c_str()) == 0) {
-    chmod(dst.c_str(), 0600);
-    return true;
-  }
-  if (errno != EXDEV) {
-    if (error) *error = "cannot save download (errno " + std::to_string(errno) + ")";
-    return false;
-  }
-  int in_fd = open(src, O_RDONLY | O_CLOEXEC);
-  if (in_fd < 0) {
-    if (error) *error = "cannot read temporary download (errno " + std::to_string(errno) + ")";
-    return false;
-  }
-  int out_fd = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-  if (out_fd < 0) {
-    int e = errno;
-    close(in_fd);
-    if (error) *error = "cannot create destination download (errno " + std::to_string(e) + ")";
-    return false;
-  }
-  std::vector<uint8_t> buf(256 * 1024);
-  bool ok = true;
-  int last_err = 0;
-  for (;;) {
-    ssize_t r = read(in_fd, buf.data(), buf.size());
-    if (r < 0 && errno == EINTR) continue;
-    if (r < 0) { ok = false; last_err = errno; break; }
-    if (r == 0) break;
-    size_t off = 0;
-    while (off < static_cast<size_t>(r)) {
-      ssize_t w = write(out_fd, buf.data() + off, static_cast<size_t>(r) - off);
-      if (w < 0 && errno == EINTR) continue;
-      if (w <= 0) { ok = false; last_err = errno; break; }
-      off += static_cast<size_t>(w);
-    }
-    if (!ok) break;
-  }
-  if (ok && fchmod(out_fd, 0600) != 0) { ok = false; last_err = errno; }
-  close(in_fd);
-  close(out_fd);
-  if (!ok) {
-    unlink(dst.c_str());
-    if (error) *error = "cannot copy download across filesystems (errno " + std::to_string(last_err) + ")";
-    return false;
-  }
-  unlink(src);
-  return true;
+  return idroid::fairplay::is_allowed_download_url(url, is_redirect, g_allow_insecure_url);
 }
 
 bool download_to_file(const std::string& url_text,
                       const std::vector<std::pair<std::string, std::string>>& headers,
-                      const std::string& destination, std::string* error) {
-  @autoreleasepool {
-    NSString* url_string = [NSString stringWithUTF8String:url_text.c_str()];
-    NSURL* url = url_string.length ? [NSURL URLWithString:url_string] : nil;
-    if (!is_allowed_download_url(url, false)) {
-      if (error) *error = "disallowed source URL";
-      return false;
-    }
-    NSURLSessionConfiguration* config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    config.timeoutIntervalForRequest = 120.0;
-    config.timeoutIntervalForResource = 3600.0;
-    config.HTTPShouldSetCookies = NO;
-    config.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
-    config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    IDroidFairPlayDownloadDelegate* delegate = [[IDroidFairPlayDownloadDelegate alloc] init];
-    NSURLSession* session = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
-
-    NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:url];
-    request.HTTPMethod = @"GET";
-    request.timeoutInterval = 3600.0;
-    for (const auto& kv : headers) {
-      if (kv.first.empty() || kv.first.find('\r') != std::string::npos ||
-          kv.first.find('\n') != std::string::npos || kv.second.find('\r') != std::string::npos ||
-          kv.second.find('\n') != std::string::npos)
-        continue;
-      [request setValue:[NSString stringWithUTF8String:kv.second.c_str()]
-    forHTTPHeaderField:[NSString stringWithUTF8String:kv.first.c_str()]];
-    }
-
-    __block std::string local_error;
-    __block long status = 0;
-    __block bool is_http = false;
-    __block bool moved = false;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    NSURLSessionDownloadTask* task = [session
-        downloadTaskWithRequest:request
-              completionHandler:^(NSURL* location, NSURLResponse* response, NSError* err) {
-                @autoreleasepool {
-                  if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-                    is_http = true;
-                    status = [(NSHTTPURLResponse*)response statusCode];
-                  }
-                  if (delegate.blockedRedirect) {
-                    local_error = "disallowed redirect URL";
-                  } else if (err) {
-                    const char* dom = err.domain.UTF8String ?: "NSError";
-                    local_error = std::string("download error ") + dom + ":" +
-                                  std::to_string(static_cast<long>(err.code));
-                  } else if (!is_http) {
-                    local_error = "non-HTTP download response";
-                  } else if (status != 200) {
-                    local_error = "download HTTP " + std::to_string(status);
-                  } else if (!location) {
-                    local_error = "download produced no file";
-                  } else {
-                    std::string move_err;
-                    if (!move_file_private(location.fileSystemRepresentation, destination, &move_err)) {
-                      local_error = move_err;
-                    } else {
-                      moved = true;
-                    }
-                  }
-                  dispatch_semaphore_signal(sem);
-                }
-              }];
-    [task resume];
-    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, int64_t(3600) * NSEC_PER_SEC);
-    if (dispatch_semaphore_wait(sem, deadline) != 0) {
-      [task cancel];
-      [session invalidateAndCancel];
-      if (error) *error = "download timed out";
-      return false;
-    }
-    [session finishTasksAndInvalidate];
-    if (!local_error.empty()) {
-      if (error) *error = local_error;
-      return false;
-    }
-    if (!moved) {
-      if (error) *error = "download did not finish";
-      return false;
-    }
-    return true;
-  }
+                      const std::string& destination,
+                      const std::function<bool()>& is_cancelled,
+                      std::string* error) {
+  idroid::fairplay::DownloadOptions opts;
+  opts.allow_insecure_url = g_allow_insecure_url;
+  return idroid::fairplay::download_to_file(
+      url_text, headers, destination, opts, is_cancelled,
+      [](int next_attempt, int max_attempts, const std::string& err, bool has_resume, int wait_ms) {
+        logf("RETRY  download attempt=%d/%d err=\"%s\" resume=%d wait=%dms",
+             next_attempt, max_attempts, err.c_str(), has_resume ? 1 : 0, wait_ms);
+      },
+      error);
 }
 
 bool is_safe_relative_ipa_path(const std::string& rel) {
@@ -889,7 +732,8 @@ void job_worker(std::string id, std::string url_text,
     int64_t started = now_ms();
 
     std::string err;
-    bool downloaded = download_to_file(url_text, headers, source, &err);
+    auto is_cancelled = [&]() { return !job_is_active(id); };
+    bool downloaded = download_to_file(url_text, headers, source, is_cancelled, &err);
     if (!job_is_active(id)) {
       cleanup_temp();
       unlink(output.c_str());
@@ -1046,6 +890,7 @@ struct HttpRequest {
   std::string query;
   std::map<std::string, std::string> headers;
   std::vector<uint8_t> body;
+  bool from_local_client = false;
 };
 
 bool send_all(int fd, const void* data, size_t len) {
@@ -1105,6 +950,7 @@ bool parse_http_request(int fd, HttpRequest* out) {
       if (pos != std::string_view::npos) {
         header_end = pos + 4;
         std::string hdrs(sv.substr(0, pos));
+        out->from_local_client = idroid::is_local_client_request(hdrs);
         size_t eol = hdrs.find("\r\n");
         if (eol == std::string::npos) return false;
         std::string line = hdrs.substr(0, eol);
@@ -1421,8 +1267,11 @@ bool parse_sinf_payload(NSDictionary* body, std::vector<ipa::Bytes>* out, std::s
   return true;
 }
 
+idroid::ClientLimiter g_client_limiter;
+
 void* handle_http_client(void* arg) {
   int fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  idroid::ClientSlot slot(g_client_limiter);
   @autoreleasepool {
     struct timeval tv{30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -1432,6 +1281,13 @@ void* handle_http_client(void* arg) {
     HttpRequest rq;
     if (!parse_http_request(fd, &rq)) {
       reply_json(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"malformed request"});
+      close(fd);
+      return nullptr;
+    }
+
+    if (!rq.from_local_client) {
+      ipa::secure_zero(rq.body);
+      reply_json(fd, 403, "Forbidden", @{@"ok": @NO, @"error": @"forbidden"});
       close(fd);
       return nullptr;
     }
@@ -1627,26 +1483,6 @@ void usage(const char* argv0) {
 
 }  // namespace
 
-@implementation IDroidFairPlayDownloadDelegate
-
-- (void)URLSession:(NSURLSession*)session
-                          task:(NSURLSessionTask*)task
-    willPerformHTTPRedirection:(NSHTTPURLResponse*)response
-                    newRequest:(NSURLRequest*)request
-             completionHandler:(void (^)(NSURLRequest* _Nullable))completionHandler {
-  (void)session;
-  (void)task;
-  (void)response;
-  if (request.URL && is_allowed_download_url(request.URL, true)) {
-    completionHandler(request);
-  } else {
-    self.blockedRedirect = YES;
-    completionHandler(nil);
-  }
-}
-
-@end
-
 int main(int argc, char** argv) {
   @autoreleasepool {
     signal(SIGPIPE, SIG_IGN);
@@ -1732,11 +1568,16 @@ int main(int argc, char** argv) {
           usleep(50000);
           continue;
         }
+        if (!g_client_limiter.try_acquire()) {
+          idroid::reject_busy_client_json(cfd);
+          continue;
+        }
         pthread_t th;
         if (pthread_create(&th, nullptr, handle_http_client,
                            reinterpret_cast<void*>(static_cast<intptr_t>(cfd))) == 0) {
           pthread_detach(th);
         } else {
+          g_client_limiter.release();
           close(cfd);
         }
       }

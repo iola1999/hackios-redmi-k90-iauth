@@ -5,6 +5,8 @@
 // tweak for iDroid. Talks to local idroid-anisetted (127.0.0.1:6969) over plain
 // POSIX sockets so NSURLSession hooks never re-enter.
 
+#include "daemon_setup.h"
+#include "fairplay_download_private.h"
 #include "function_hooks.h"
 #include "jbroot.h"
 
@@ -141,20 +143,10 @@ void logf(const char* fmt, ...) {
                    tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec,
                    static_cast<int>(tv.tv_usec / 1000), g_proc, getpid(), msg);
   if (n <= 0) return;
-  int fd = open(log_path(), O_WRONLY | O_CREAT | O_APPEND, 0666);
-  if (fd >= 0) {
-    struct stat st{};
-    if (fstat(fd, &st) == 0 && st.st_size >= kLogMaxBytes) {
-      close(fd);
-      rename(log_path(), log_backup_path());
-      fd = open(log_path(), O_WRONLY | O_CREAT | O_APPEND, 0666);
-    }
-    if (fd >= 0) {
-      fchmod(fd, 0666);
-      (void)write(fd, line, static_cast<size_t>(n));
-      close(fd);
-    }
-  }
+  // Shared across root (akd, installd) and mobile (Preferences, AppStore) processes,
+  // so mode stays 0666 while O_NOFOLLOW|O_NONBLOCK|S_ISREG refuses symlinks and FIFOs.
+  idroid_append_rotating_log(log_path(), log_backup_path(), 0666, kLogMaxBytes,
+                             line, static_cast<size_t>(n));
 }
 
 bool hook_method(const char* cls_name, const char* sel_name, bool is_class_method,
@@ -3916,8 +3908,7 @@ static void dd_cache_sinf(uint64_t itemId, NSString* bid, NSData* sinf) {
   if (bid.length > 0) g_dd_sinf_by_bundle[bid] = [sinf copy];
   pthread_mutex_unlock(&g_dd_mu);
   if (itemId > 0) {
-    int fd = open(dd_sinf_path(itemId).c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd >= 0) { (void)write(fd, sinf.bytes, sinf.length); close(fd); }
+    (void)idroid_write_tmp_cache_file(dd_sinf_path(itemId).c_str(), sinf.bytes, sinf.length, 0600);
   }
 }
 
@@ -3928,8 +3919,11 @@ static NSData* dd_load_sinf(uint64_t itemId, NSString* bid) {
   pthread_mutex_unlock(&g_dd_mu);
   if (found.length > 0) return found;
   if (itemId > 0) {
-    NSData* d = [NSData dataWithContentsOfFile:@(dd_sinf_path(itemId).c_str())];
-    if (d.length > 0) return d;
+    void* buf = nullptr;
+    size_t len = 0;
+    if (idroid_read_tmp_cache_file(dd_sinf_path(itemId).c_str(), 1u << 20, &buf, &len) == 0 && buf) {
+      return [NSData dataWithBytesNoCopy:buf length:len freeWhenDone:YES];
+    }
   }
   return nil;
 }
@@ -4032,7 +4026,9 @@ static bool dd_fairplay_available(void) {
 static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NSData*>* sinfs,
                                       uint64_t itemId, NSString* bid,
                                       NSString* __autoreleasing* outURL, uint64_t* outSize,
-                                      bool* outPlaintextVerified, bool* outPassthrough) {
+                                      bool* outPlaintextVerified, bool* outPassthrough,
+                                      NSString* __autoreleasing* outError) {
+  if (outError) *outError = nil;
   if (!sourceURL.length) return false;
   NSMutableDictionary* req = [NSMutableDictionary dictionaryWithDictionary:@{
     @"url": sourceURL,
@@ -4073,12 +4069,14 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       logf("FairPlay asset cancelled item=%llu id=%s", static_cast<unsigned long long>(itemId),
            assetId.UTF8String ?: "?");
       dd_fairplay_remove_asset_id(assetId);
+      if (outError) *outError = @"cancelled";
       return false;
     }
     if (monotonic_ms() >= deadline) {
       logf("FairPlay asset timeout item=%llu id=%s", static_cast<unsigned long long>(itemId),
            assetId.UTF8String ?: "?");
       dd_fairplay_remove_asset_id(assetId);
+      if (outError) *outError = @"timeout";
       return false;
     }
     int sst = 0;
@@ -4086,6 +4084,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
     if (!local_http_port(kFairplayPort, "GET", statusPath.UTF8String, nullptr, nullptr, 0, &sst, sr) ||
         sst != 200 || sr.empty()) {
       logf("FairPlay asset status failed item=%llu status=%d", static_cast<unsigned long long>(itemId), sst);
+      if (outError) *outError = [NSString stringWithFormat:@"status HTTP %d", sst];
       return false;
     }
     NSData* sd = [NSData dataWithBytes:sr.data() length:sr.size()];
@@ -4107,6 +4106,7 @@ static bool dd_fairplay_prepare_asset(id dlTask, NSString* sourceURL, NSArray<NS
       logf("FairPlay asset failed item=%llu error=%s", static_cast<unsigned long long>(itemId),
            err.UTF8String ?: "?");
       dd_fairplay_remove_asset_id(assetId);
+      if (outError) *outError = err;
       return false;
     }
     usleep(200000);
@@ -4168,6 +4168,7 @@ static BOOL dd_rewrite_package_asset(id pkg, id pprops, NSString* urlStr, uint64
 static void (*orig_app_dl_main)(id, SEL, id) = nullptr;
 static __thread int t_in_app_dl = 0;
 static void hook_app_dl_main(id self, SEL _cmd, id handler) {
+  NSError* abortError = nil;
   if (g_is_appstored && t_in_app_dl == 0 && self != nil) {
     t_in_app_dl++;
     @autoreleasepool {
@@ -4257,10 +4258,11 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
             }
           }
           NSString* localURL = nil;
+          NSString* fpErr = nil;
           uint64_t newSize = 0;
           bool verified = false, passthrough = false;
           if (dd_fairplay_prepare_asset(self, asset.url, sinfsToSend, itemId, bid,
-                                        &localURL, &newSize, &verified, &passthrough)) {
+                                        &localURL, &newSize, &verified, &passthrough, &fpErr)) {
             if (dd_rewrite_package_asset(pkg, pprops, localURL, newSize, asset.uncompressedSize,
                                          nil, 0, asset.sinf, itemId, bid)) {
               fairplayDone = true;
@@ -4270,13 +4272,19 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
                    static_cast<unsigned long>(sinfsToSend.count),
                    verified ? 1 : 0, passthrough ? 1 : 0);
             }
+          } else if (idroid::fairplay::is_abortable_fairplay_error(fpErr)) {
+            logf("FairPlay asset download failed item=%llu (%s); aborting encrypted fallback",
+                 static_cast<unsigned long long>(itemId), fpErr.UTF8String ?: "?");
+            NSInteger code = [fpErr isEqualToString:@"timeout"]
+                ? NSURLErrorTimedOut : NSURLErrorNetworkConnectionLost;
+            abortError = [NSError errorWithDomain:NSURLErrorDomain code:code userInfo:nil];
           } else {
-            logf("FairPlay asset unavailable item=%llu; keeping the original download path",
-                 static_cast<unsigned long long>(itemId));
+            logf("FairPlay asset unavailable item=%llu (%s); keeping original download path",
+                 static_cast<unsigned long long>(itemId), fpErr.UTF8String ?: "none");
           }
         }
 
-        if (!fairplayDone && dpLen > 0 && haveAsset) {
+        if (!abortError && !fairplayDone && dpLen > 0 && haveAsset) {
           if (dd_rewrite_package_asset(pkg, pprops, asset.url, asset.fileSize, asset.uncompressedSize,
                                        asset.chunkHashes, asset.chunkSize, asset.sinf, itemId, bid)) {
             logf("PlaintextIPA rewrite OK src=%s item=%llu bytes=%llu chunks=%lu sinf=%lu host=%s",
@@ -4290,6 +4298,11 @@ static void hook_app_dl_main(id self, SEL _cmd, id handler) {
       }
     }
     t_in_app_dl--;
+  }
+  if (abortError && handler) {
+    void (^finish)(NSError*) = [handler copy];
+    finish(abortError);
+    return;
   }
   if (orig_app_dl_main) orig_app_dl_main(self, _cmd, handler);
 }
@@ -4368,29 +4381,7 @@ static NSString* fp_resolve_macho_path_for_url(NSURL* url, NSString* __autorelea
 }
 
 static bool fp_sha256_file_hex(NSString* path, char outHex[65]) {
-  if (!path.length) return false;
-  int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-  CC_SHA256_CTX ctx;
-  CC_SHA256_Init(&ctx);
-  uint8_t buf[65536];
-  for (;;) {
-    ssize_t n = read(fd, buf, sizeof(buf));
-    if (n < 0 && errno == EINTR) continue;
-    if (n < 0) { close(fd); return false; }
-    if (n == 0) break;
-    CC_SHA256_Update(&ctx, buf, static_cast<CC_LONG>(n));
-  }
-  close(fd);
-  uint8_t dig[CC_SHA256_DIGEST_LENGTH];
-  CC_SHA256_Final(dig, &ctx);
-  static const char kHex[] = "0123456789abcdef";
-  for (size_t i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
-    outHex[i * 2] = kHex[dig[i] >> 4];
-    outHex[i * 2 + 1] = kHex[dig[i] & 0x0f];
-  }
-  outHex[64] = '\0';
-  return true;
+  return path.length > 0 && idroid::fairplay::sha256_regular_file_hex(path.fileSystemRepresentation, outHex);
 }
 
 static bool fp_query_verified_binary(const char* sha256Hex) {

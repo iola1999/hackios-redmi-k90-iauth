@@ -1,18 +1,24 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """K90 Rootless package metadata and build contract tests."""
 
+import hashlib
 import io
+import json
 import plistlib
+import shutil
+import subprocess
 import tarfile
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "com.annibale.appleauth"
-VERSION = "0.7.0-k90.3"
+VERSION = "0.7.0-k90.4"
 ARCH = "iphoneos-arm64"
 DEB_NAME = f"{PACKAGE}_{VERSION}_{ARCH}.deb"
 DEB = ROOT / "out" / DEB_NAME
+MANIFEST = ROOT / "out" / "appleauth.json"
 
 DAEMONS = {
     f"{PACKAGE}.anisetted.plist": (f"{PACKAGE}.anisetted", "/var/jb/usr/libexec/idroid-anisetted", "6969"),
@@ -228,6 +234,87 @@ class BuiltPackageTests(unittest.TestCase):
             ).read()
         )
         self.assertEqual(compat["Filter"]["Mode"], "Any")
+
+    def test_latest_manifest_matches_built_deb(self):
+        self.assertTrue(MANIFEST.is_file(), f"missing manifest: {MANIFEST}")
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        deb_bytes = DEB.read_bytes()
+        expected = {
+            "architecture": ARCH,
+            "name": DEB_NAME,
+            "package": PACKAGE,
+            "sha256": hashlib.sha256(deb_bytes).hexdigest(),
+            "size": len(deb_bytes),
+            "url": f"https://github.com/iola1999/hackios-redmi-k90-iauth/releases/download/v{VERSION}/{DEB_NAME}",
+            "version": VERSION,
+        }
+        self.assertEqual(manifest, expected)
+
+    def test_anisetted_binary_carries_xcode_gsa_headers_and_valid_signature(self):
+        anisetted_bytes = self.data_tar.extractfile(
+            self.data_members["./var/jb/usr/libexec/idroid-anisetted"]
+        ).read()
+        for needle in (
+            b"text/x-xml-plist",
+            b"X-Apple-Client-App-Name",
+            b"Xcode",
+            b"X-Apple-I-Client-Bundle-Id",
+            b"com.apple.dt.Xcode",
+            b"X-Apple-App-Info",
+            b"com.apple.gs.xcode.auth",
+            b"X-Xcode-Version",
+            b"27.0 (27A5218g)",
+            b"X-Apple-I-SRL-NO",
+            b"gsa_header_version",
+            b"sec-fetch-site",
+            b"{\"ok\":false,\"error\":\"busy\"}",
+        ):
+            self.assertIn(needle, anisetted_bytes, needle.decode("ascii"))
+        self.assertNotIn(b"\x00Setup\x00", anisetted_bytes)
+
+        for daemon_rel in (
+            "./var/jb/usr/libexec/idroid-nacd",
+            "./var/jb/usr/libexec/idroid-fairplayd",
+        ):
+            dbytes = self.data_tar.extractfile(self.data_members[daemon_rel]).read()
+            self.assertIn(b"sec-fetch-site", dbytes, daemon_rel)
+            self.assertIn(b"{\"ok\":false,\"error\":\"busy\"}", dbytes, daemon_rel)
+
+        if shutil.which("lipo") and shutil.which("codesign"):
+            with tempfile.TemporaryDirectory() as tmp:
+                stage = Path(tmp)
+                self.data_tar.extractall(stage, filter="data")
+                arm64e_bins = [
+                    "var/jb/usr/libexec/idroid-anisetted",
+                    "var/jb/usr/libexec/idroid-auth-selftest",
+                    "var/jb/usr/lib/TweakInject/AuthCompat.dylib",
+                    "var/jb/Applications/AppleAuthImporter.app/AppleAuthImporter",
+                ]
+                arm64_bins = [
+                    "var/jb/usr/libexec/idroid-nacd",
+                    "var/jb/usr/libexec/idroid-fairplayd",
+                ]
+                for rel in arm64e_bins:
+                    info = subprocess.check_output(["lipo", "-info", str(stage / rel)], text=True)
+                    self.assertIn("arm64e", info, rel)
+                for rel in arm64_bins:
+                    info = subprocess.check_output(["lipo", "-info", str(stage / rel)], text=True)
+                    self.assertIn("arm64", info, rel)
+                    self.assertNotIn("arm64e", info, rel)
+                for rel in [
+                    "var/jb/usr/libexec/idroid-anisetted",
+                    "var/jb/usr/libexec/idroid-nacd",
+                    "var/jb/usr/libexec/idroid-fairplayd",
+                    "var/jb/usr/libexec/idroid-auth-selftest",
+                    "var/jb/usr/lib/TweakInject/AuthCompat.dylib",
+                    "var/jb/Applications/AppleAuthImporter.app",
+                ]:
+                    subprocess.run(
+                        ["codesign", "--verify", "--strict", str(stage / rel)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
 
 
 if __name__ == "__main__":

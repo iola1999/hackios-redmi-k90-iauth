@@ -13,6 +13,7 @@
 // under <bootstrap>/var/db/idroid-auth/AppleAccount_26A434.
 
 #include "daemon_setup.h"
+#include "local_request_guard.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -108,10 +109,7 @@ int64_t monotonic_ms() {
 
 void log_open() {
   pthread_mutex_lock(&g_log_mu);
-  if (!g_log_fp) {
-    g_log_fp = fopen(log_path(), "a");
-    if (g_log_fp) chmod(log_path(), 0644);
-  }
+  if (!g_log_fp) g_log_fp = idroid_open_log("/tmp/nacd.log");
   pthread_mutex_unlock(&g_log_mu);
 }
 
@@ -137,8 +135,7 @@ void logf(const char* fmt, ...) {
     if (ftell(g_log_fp) >= kLogMaxBytes) {
       fclose(g_log_fp);
       rename(log_path(), log_backup_path());
-      g_log_fp = fopen(log_path(), "a");
-      if (g_log_fp) chmod(log_path(), 0644);
+      g_log_fp = idroid_open_log("/tmp/nacd.log");
     }
     if (g_log_fp) {
       fputs(line, g_log_fp);
@@ -154,10 +151,11 @@ void logf(const char* fmt, ...) {
 
 bool read_file_bytes(const std::string& path, size_t max_bytes, Bytes& out) {
   out.clear();
-  int fd = open(path.c_str(), O_RDONLY);
+  int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return false;
   struct stat st{};
-  if (fstat(fd, &st) != 0 || st.st_size <= 0 || static_cast<size_t>(st.st_size) > max_bytes) {
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      static_cast<size_t>(st.st_size) > max_bytes) {
     close(fd);
     return false;
   }
@@ -178,25 +176,7 @@ bool read_file_bytes(const std::string& path, size_t max_bytes, Bytes& out) {
 }
 
 bool write_file_atomic(const std::string& path, const void* data, size_t len) {
-  std::string tmp = path + ".tmp";
-  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  if (fd < 0) return false;
-  const uint8_t* p = static_cast<const uint8_t*>(data);
-  size_t rem = len;
-  while (rem > 0) {
-    ssize_t w = write(fd, p, rem);
-    if (w < 0 && errno == EINTR) continue;
-    if (w <= 0) {
-      close(fd);
-      unlink(tmp.c_str());
-      return false;
-    }
-    p += w;
-    rem -= static_cast<size_t>(w);
-  }
-  fsync(fd);
-  close(fd);
-  return rename(tmp.c_str(), path.c_str()) == 0;
+  return idroid_write_file_atomic_c(path.c_str(), data, len) == 0;
 }
 
 bool verify_sha256(const uint8_t* data, size_t len, const char* expected_hex, char got_hex[65]) {
@@ -1392,8 +1372,11 @@ void write_json(int fd, int code, const char* reason, NSDictionary* obj) {
   write_http(fd, code, reason, "application/json", d.bytes, d.length);
 }
 
+idroid::ClientLimiter g_client_limiter;
+
 void* handle_client(void* arg) {
   int fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  idroid::ClientSlot slot(g_client_limiter);
   @autoreleasepool {
     struct timeval tv{30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -1453,6 +1436,13 @@ void* handle_client(void* arg) {
     std::string method = first_line.substr(0, sp1);
     std::string target = first_line.substr(sp1 + 1, sp2 - sp1 - 1);
     std::string path = target.substr(0, target.find('?'));
+
+    const std::string_view head(reinterpret_cast<const char*>(buf.data()), hdr_end);
+    if (!idroid::is_local_client_request(head)) {
+      write_json(fd, 403, "Forbidden", @{@"error": @"forbidden"});
+      close(fd);
+      return nullptr;
+    }
 
     if (method == "GET" && (path == "/health" || path == "/absinthe-healthz")) {
       write_json(fd, 200, "OK", g_daemon->health());
@@ -1577,11 +1567,16 @@ int main(int argc, char** argv) {
         usleep(50000);
         continue;
       }
+      if (!g_client_limiter.try_acquire()) {
+        idroid::reject_busy_client_json(cfd);
+        continue;
+      }
       pthread_t th;
       if (pthread_create(&th, nullptr, handle_client,
                          reinterpret_cast<void*>(static_cast<intptr_t>(cfd))) == 0) {
         pthread_detach(th);
       } else {
+        g_client_limiter.release();
         close(cfd);
       }
     }

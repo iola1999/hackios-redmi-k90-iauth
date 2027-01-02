@@ -4,7 +4,9 @@
 // for the iDroid package. Links MIT-licensed apple-auth/apple-auth v0.1.3 +
 // MbedTLS 3.6.2 and uses native NSURLSession for HTTPS transport to Apple.
 
+#include "anisette_gsa_private.h"
 #include "daemon_setup.h"
+#include "local_request_guard.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -63,12 +65,14 @@ namespace {
 constexpr uint16_t kDefaultPort = 6969;
 constexpr long kLogMaxBytes = 512 * 1024;
 constexpr const char* kProfileFilename = "adi.pb";
-constexpr int kIdentitySchemaVersion = 2;
-
-constexpr const char* kClientInfoGsa =
-    "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
-constexpr const char* kProvUserAgent =
-    "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0";
+using idroid::anisette::from_hex;
+using idroid::anisette::kClientInfoGsa;
+using idroid::anisette::kGsaHeaderVersion;
+using idroid::anisette::kIdentitySchemaVersion;
+using idroid::anisette::read_file_bytes;
+using idroid::anisette::to_hex;
+using idroid::anisette::utc_iso8601;
+using idroid::anisette::write_file_atomic;
 constexpr const char* kStoreProvUserAgent =
     "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6";
 constexpr const char* kStoreFinishUrl =
@@ -114,10 +118,7 @@ std::atomic<bool> g_stop{false};
 
 void log_open() {
   std::lock_guard<std::mutex> lk(g_log_mu);
-  if (!g_log_fp) {
-    g_log_fp = fopen(log_path(), "a");
-    if (g_log_fp) chmod(log_path(), 0644);
-  }
+  if (!g_log_fp) g_log_fp = idroid_open_log("/tmp/anisetted.log");
 }
 
 void logf(const char* fmt, ...) {
@@ -143,8 +144,7 @@ void logf(const char* fmt, ...) {
     if (pos >= kLogMaxBytes) {
       fclose(g_log_fp);
       rename(log_path(), log_backup_path());
-      g_log_fp = fopen(log_path(), "a");
-      if (g_log_fp) chmod(log_path(), 0644);
+      g_log_fp = idroid_open_log("/tmp/anisetted.log");
     }
   }
   if (g_log_fp) {
@@ -155,89 +155,6 @@ void logf(const char* fmt, ...) {
     fputs(line, stderr);
     fflush(stderr);
   }
-}
-
-std::string utc_iso8601(time_t t) {
-  struct tm g{};
-  gmtime_r(&t, &g);
-  char buf[32];
-  snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
-           g.tm_year + 1900, g.tm_mon + 1, g.tm_mday,
-           g.tm_hour, g.tm_min, g.tm_sec);
-  return std::string(buf);
-}
-
-std::string to_hex(const uint8_t* data, size_t n, bool upper = false) {
-  const char* lut = upper ? "0123456789ABCDEF" : "0123456789abcdef";
-  std::string s;
-  s.reserve(n * 2);
-  for (size_t i = 0; i < n; ++i) {
-    s.push_back(lut[data[i] >> 4]);
-    s.push_back(lut[data[i] & 0xf]);
-  }
-  return s;
-}
-
-bool from_hex(const std::string& hex, std::vector<uint8_t>& out) {
-  if (hex.size() % 2 != 0) return false;
-  out.resize(hex.size() / 2);
-  auto nibble = [](char c) -> int {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-  };
-  for (size_t i = 0; i < out.size(); ++i) {
-    int hi = nibble(hex[2 * i]);
-    int lo = nibble(hex[2 * i + 1]);
-    if (hi < 0 || lo < 0) return false;
-    out[i] = static_cast<uint8_t>((hi << 4) | lo);
-  }
-  return true;
-}
-
-bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out) {
-  int fd = open(path.c_str(), O_RDONLY);
-  if (fd < 0) return false;
-  struct stat st{};
-  if (fstat(fd, &st) != 0 || st.st_size < 0 || st.st_size > (4 << 20)) {
-    close(fd);
-    return false;
-  }
-  out.resize(static_cast<size_t>(st.st_size));
-  size_t off = 0;
-  while (off < out.size()) {
-    ssize_t r = read(fd, out.data() + off, out.size() - off);
-    if (r <= 0) {
-      close(fd);
-      return false;
-    }
-    off += static_cast<size_t>(r);
-  }
-  close(fd);
-  return true;
-}
-
-bool write_file_atomic(const std::string& path, const void* data, size_t len) {
-  std::string tmp = path + ".tmp";
-  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  if (fd < 0) return false;
-  const uint8_t* p = static_cast<const uint8_t*>(data);
-  size_t rem = len;
-  while (rem > 0) {
-    ssize_t w = write(fd, p, rem);
-    if (w < 0 && errno == EINTR) continue;
-    if (w <= 0) {
-      close(fd);
-      unlink(tmp.c_str());
-      return false;
-    }
-    p += w;
-    rem -= static_cast<size_t>(w);
-  }
-  fsync(fd);
-  close(fd);
-  return rename(tmp.c_str(), path.c_str()) == 0;
 }
 
 NSURLSession* shared_https_session() {
@@ -523,13 +440,29 @@ class AuthState {
   }
 
   NSDictionary* get_gsa_anisette(bool force_reprovision, std::string* err_out) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (force_reprovision) {
-      gsa_profile_.reset();
-      unlink(gsa_profile_path().c_str());
-    }
+    return idroid::anisette::run_era_provisioned(
+        mu_, gsa_prov_mu_, gsa_era_, force_reprovision,
+        [&]() { return gsa_profile_ != nullptr; },
+        [&]() {
+          gsa_profile_.reset();
+          unlink(gsa_profile_path().c_str());
+        },
+        [&]() { return provision_gsa(err_out); },
+        [&](ProvisionedGsa&& fresh) {
+          routing_info_ = std::move(fresh.routing_info);
+          write_file_atomic(gsa_profile_path(), fresh.exported.data(), fresh.exported.size());
+          save_identity_locked();
+          gsa_profile_ = std::move(fresh.profile);
+          logf("PROV   GSA Anisette provisioned (rinfo=%s mid=%s)",
+               routing_info_.c_str(), gsa_profile_->machine_id_header().c_str());
+        },
+        [&]() -> NSDictionary* { return gsa_anisette_locked(err_out); });
+  }
+
+  NSDictionary* gsa_anisette_locked(std::string* err_out) {
     if (!gsa_profile_) {
-      if (!provision_gsa_locked(err_out)) return nil;
+      if (err_out && err_out->empty()) *err_out = "GSA profile cleared";
+      return nil;
     }
     time_t now = time(nullptr);
     std::string otp;
@@ -572,6 +505,7 @@ class AuthState {
 
   bool erase_gsa() {
     std::lock_guard<std::mutex> lk(mu_);
+    (void)gsa_era_.invalidate();
     gsa_profile_.reset();
     routing_info_.clear();
     unlink(gsa_profile_path().c_str());
@@ -581,13 +515,27 @@ class AuthState {
   }
 
   NSDictionary* get_store_amd(bool force_reprovision, std::string* err_out) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (force_reprovision) {
-      store_profile_.reset();
-      unlink(store_profile_path().c_str());
-    }
+    return idroid::anisette::run_era_provisioned(
+        mu_, store_prov_mu_, store_era_, force_reprovision,
+        [&]() { return store_profile_ != nullptr; },
+        [&]() {
+          store_profile_.reset();
+          unlink(store_profile_path().c_str());
+        },
+        [&]() { return provision_store(err_out); },
+        [&](ProvisionedStore&& fresh) {
+          write_file_atomic(store_profile_path(), fresh.exported.data(), fresh.exported.size());
+          save_identity_locked();
+          store_profile_ = std::move(fresh.profile);
+          logf("STORE  Store AMD provisioned (%zu bytes)", fresh.exported.size());
+        },
+        [&]() -> NSDictionary* { return store_amd_locked(err_out); });
+  }
+
+  NSDictionary* store_amd_locked(std::string* err_out) {
     if (!store_profile_) {
-      if (!provision_store_locked(err_out)) return nil;
+      if (err_out && err_out->empty()) *err_out = "Store profile cleared";
+      return nil;
     }
     time_t now = time(nullptr);
     std::string otp;
@@ -615,6 +563,7 @@ class AuthState {
 
   void erase_store_amd() {
     std::lock_guard<std::mutex> lk(mu_);
+    (void)store_era_.invalidate();
     store_profile_.reset();
     unlink(store_profile_path().c_str());
     for (auto& s : store_prov_slots_) {
@@ -808,6 +757,7 @@ class AuthState {
       if (is_store_amd) {
         write_file_atomic(store_profile_path(), blob.data(), blob.size());
         store_profile_ = std::make_unique<apple_auth::Profile>(std::move(prof));
+        store_era_.install_external();
       } else {
         write_file_atomic(md_profile_path(dsid), blob.data(), blob.size());
         md_profiles_[dsid] = std::make_unique<apple_auth::Profile>(std::move(prof));
@@ -871,24 +821,36 @@ class AuthState {
   }
 
   bool mescal_sign(const std::vector<uint8_t>& body, std::vector<uint8_t>& sig_out, std::string* err_out) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!sap_ || !sap_->ready()) {
-      if (!prepare_sap_locked(err_out)) return false;
-    }
-    try {
-      auto sig = sap_->sign(apple_auth::ByteView(body.data(), body.size()));
-      sig_out.assign(sig.begin(), sig.end());
-      ++sap_hits_;
-      if (sap_hits_ <= 10 || (sap_hits_ % 50) == 0) {
-        logf("SAP    sign #%llu in=%zu -> sig=%zu",
-             static_cast<unsigned long long>(sap_hits_), body.size(), sig_out.size());
-      }
-      return true;
-    } catch (const std::exception& e) {
-      sap_.reset();
-      if (err_out) *err_out = e.what();
-      return false;
-    }
+    return idroid::anisette::run_era_provisioned(
+        mu_, sap_prov_mu_, sap_era_, false,
+        [&]() { return sap_ != nullptr && sap_->ready(); },
+        [&]() { sap_.reset(); },
+        [&]() { return prepare_sap(err_out); },
+        [&](std::unique_ptr<apple_auth::SapSession>&& pending) {
+          sap_ = std::move(pending);
+          logf("SAP    SAP-200 session ready");
+        },
+        [&]() -> bool {
+          if (!sap_ || !sap_->ready()) {
+            if (err_out && err_out->empty()) *err_out = "SAP session unavailable";
+            return false;
+          }
+          try {
+            auto sig = sap_->sign(apple_auth::ByteView(body.data(), body.size()));
+            sig_out.assign(sig.begin(), sig.end());
+            ++sap_hits_;
+            if (sap_hits_ <= 10 || (sap_hits_ % 50) == 0) {
+              logf("SAP    sign #%llu in=%zu -> sig=%zu",
+                   static_cast<unsigned long long>(sap_hits_), body.size(), sig_out.size());
+            }
+            return true;
+          } catch (const std::exception& e) {
+            (void)sap_era_.invalidate();
+            sap_.reset();
+            if (err_out) *err_out = e.what();
+            return false;
+          }
+        });
   }
 
   NSDictionary* configurator_status() {
@@ -906,8 +868,9 @@ class AuthState {
     };
   }
 
-  void erase_configurator_session() {
+  void erase_configurator_session(const std::string& rejected_token = {}) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!rejected_token.empty() && cfg_session_.password_token != rejected_token) return;
     cfg_session_ = ConfiguratorSession{};
     cfg_sap_.reset();
     unlink(configurator_session_path().c_str());
@@ -1471,15 +1434,22 @@ class AuthState {
         }
       }
 
-      bool isAuthFail = (failCode == "1008" || failCode == "2034" || failCode == "2042" ||
-                         failCode == "5002" || failMsg == "Your password has changed.");
-      if (isAuthFail) {
+      auto is_auth_failure = [](const std::string& code, const std::string& msg) -> bool {
+        return code == "1008" || code == "2034" || code == "2042" ||
+               code == "5002" || msg == "HTTP 401" || msg == "Your password has changed.";
+      };
+      auto record_auth_failure = [&](const std::string& code, const std::string& msg) {
+        const std::string& reason = !code.empty() ? code : msg;
         anyAuthErr = true;
-        lastErr = "auth failed (" + failCode + ")";
+        lastErr = "auth failed (" + reason + ")";
         if (cred.is_saved) {
-          logf("CFG    saved Configurator token rejected (%s); clearing", failCode.c_str());
-          erase_configurator_session();
+          logf("CFG    saved Configurator token rejected (%s); clearing", reason.c_str());
+          erase_configurator_session(cred.token);
         }
+      };
+
+      if (is_auth_failure(failCode, failMsg)) {
+        record_auth_failure(failCode, failMsg);
         continue;
       }
 
@@ -1505,6 +1475,10 @@ class AuthState {
         }
         logf("CFG    volumeStore miss cred=%s item=%llu fail=%s msg=\"%s\"",
              cred.tag, static_cast<unsigned long long>(itemId), vFail.c_str(), vMsg.c_str());
+        if (is_auth_failure(vFail, vMsg)) {
+          record_auth_failure(vFail, vMsg);
+          continue;
+        }
       }
 
       // Step 4: fallback DownloadDispatch /r/redownload
@@ -1525,6 +1499,10 @@ class AuthState {
         }
         logf("CFG    redownload miss cred=%s item=%llu fail=%s msg=\"%s\"",
              cred.tag, static_cast<unsigned long long>(itemId), rFail.c_str(), rMsg.c_str());
+        if (is_auth_failure(rFail, rMsg)) {
+          record_auth_failure(rFail, rMsg);
+          continue;
+        }
       }
 
       if (!failMsg.empty()) lastErr = failMsg;
@@ -1542,6 +1520,7 @@ class AuthState {
     return @{
       @"ok": @YES,
       @"apple_auth_version": [NSString stringWithUTF8String:apple_auth::version()],
+      @"gsa_header_version": @(kGsaHeaderVersion),
       @"provisioned": @(gsa_profile_ != nullptr),
       @"store_provisioned": @(store_profile_ != nullptr),
       @"sap_ready": @(sap_ != nullptr && sap_->ready()),
@@ -1594,82 +1573,52 @@ class AuthState {
     }
   }
 
-  // Deterministic 10-char Apple Silicon serial derived identically to idroid-nacd.mm
-  static std::string derive_serial_number(const apple_auth::HardwareId& hw,
-                                          const std::string& device_id) {
-    std::string seed = to_hex(hw.data(), hw.size(), false) + ":" + device_id + ":nac-arm64-v1";
-    uint8_t d1[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(seed.data(), static_cast<CC_LONG>(seed.size()), d1);
-    static const char kAlpha[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    char ser[11];
-    for (int i = 0; i < 10; ++i) ser[i] = kAlpha[d1[16 + i] & 31u];
-    ser[10] = '\0';
-    return std::string(ser);
-  }
-
   void load_or_create_identity_locked() {
-    std::vector<uint8_t> raw;
-    if (read_file_bytes(identity_path(), raw)) {
-      NSData* d = [NSData dataWithBytes:raw.data() length:raw.size()];
-      id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-      if ([obj isKindOfClass:[NSDictionary class]]) {
-        NSDictionary* j = (NSDictionary*)obj;
-        NSNumber* ver = j[@"schema_version"];
-        NSString* did = j[@"device_id"];
-        NSString* hwh = j[@"hardware_hex"];
-        NSString* luh = j[@"local_user_hash"];
-        NSString* sg = j[@"store_guid"];
-        NSString* ri = j[@"routing_info"];
-        std::vector<uint8_t> hb;
-        if ([ver isKindOfClass:[NSNumber class]] && [ver intValue] == kIdentitySchemaVersion &&
-            [did isKindOfClass:[NSString class]] && did.length == 36 &&
-            [hwh isKindOfClass:[NSString class]] && from_hex([hwh UTF8String], hb) && hb.size() == 20 &&
-            [luh isKindOfClass:[NSString class]] && luh.length == 64 &&
-            [sg isKindOfClass:[NSString class]] && sg.length == 12) {
-          device_id_ = [did UTF8String];
-          memcpy(hw_.data(), hb.data(), 20);
-          local_user_hash_ = [luh UTF8String];
-          store_guid_ = [sg UTF8String];
-          serial_number_ = derive_serial_number(hw_, device_id_);
-          if ([ri isKindOfClass:[NSString class]]) routing_info_ = [ri UTF8String];
-          logf("INIT   loaded v%d identity device_id=%s serial=%s routing=%s",
-               kIdentitySchemaVersion, device_id_.c_str(), serial_number_.c_str(),
-               routing_info_.empty() ? "(none)" : routing_info_.c_str());
-          return;
+    idroid::anisette::IdentityRecord rec;
+    auto res = idroid::anisette::load_or_create_identity_record(state_dir_, rec);
+    device_id_ = std::move(rec.device_id);
+    memcpy(hw_.data(), rec.hw.data(), hw_.size());
+    local_user_hash_ = std::move(rec.local_user_hash);
+    store_guid_ = std::move(rec.store_guid);
+    serial_number_ = std::move(rec.serial_number);
+    routing_info_ = std::move(rec.routing_info);
+
+    switch (res.action) {
+      case idroid::anisette::IdentityLoadAction::kLoadedCurrent:
+        logf("INIT   loaded v%d identity device_id=%s serial=%s routing=%s",
+             kIdentitySchemaVersion, device_id_.c_str(), serial_number_.c_str(),
+             routing_info_.empty() ? "(none)" : routing_info_.c_str());
+        break;
+      case idroid::anisette::IdentityLoadAction::kInvalidatedLegacyGsaProfile:
+        if (res.had_legacy_gsa_state) {
+          logf("INIT   invalidated legacy GSA ADI profile (gsa_header_version %d -> %d)",
+               res.previous_gsa_header_version, kGsaHeaderVersion);
         }
+        logf("INIT   loaded v%d identity device_id=%s serial=%s routing=(none)",
+             kIdentitySchemaVersion, device_id_.c_str(), serial_number_.c_str());
+        break;
+      case idroid::anisette::IdentityLoadAction::kUpgradedLegacySchema:
         logf("INIT   upgrading legacy identity to schema v%d (clearing old ADI profiles)",
              kIdentitySchemaVersion);
-        unlink(gsa_profile_path().c_str());
-        unlink(store_profile_path().c_str());
-      }
+        logf("INIT   created v%d identity device_id=%s serial=%s store_guid=%s",
+             kIdentitySchemaVersion, device_id_.c_str(), serial_number_.c_str(), store_guid_.c_str());
+        break;
+      case idroid::anisette::IdentityLoadAction::kCreatedFresh:
+        logf("INIT   created v%d identity device_id=%s serial=%s store_guid=%s",
+             kIdentitySchemaVersion, device_id_.c_str(), serial_number_.c_str(), store_guid_.c_str());
+        break;
     }
-    device_id_ = [[[NSUUID UUID] UUIDString] UTF8String];
-    arc4random_buf(hw_.data(), hw_.size());
-    uint8_t lu_raw[32];
-    arc4random_buf(lu_raw, sizeof(lu_raw));
-    local_user_hash_ = to_hex(lu_raw, sizeof(lu_raw), true);
-    uint8_t sg_raw[6];
-    arc4random_buf(sg_raw, sizeof(sg_raw));
-    store_guid_ = to_hex(sg_raw, sizeof(sg_raw), true);
-    serial_number_ = derive_serial_number(hw_, device_id_);
-    routing_info_.clear();
-    save_identity_locked();
-    logf("INIT   created v%d identity device_id=%s serial=%s store_guid=%s",
-         kIdentitySchemaVersion, device_id_.c_str(), serial_number_.c_str(), store_guid_.c_str());
   }
 
   void save_identity_locked() {
-    std::string hwh = to_hex(hw_.data(), hw_.size(), false);
-    NSDictionary* j = @{
-      @"schema_version": @(kIdentitySchemaVersion),
-      @"device_id": [NSString stringWithUTF8String:device_id_.c_str()],
-      @"hardware_hex": [NSString stringWithUTF8String:hwh.c_str()],
-      @"local_user_hash": [NSString stringWithUTF8String:local_user_hash_.c_str()],
-      @"store_guid": [NSString stringWithUTF8String:store_guid_.c_str()],
-      @"routing_info": [NSString stringWithUTF8String:routing_info_.c_str()],
-    };
-    NSData* d = [NSJSONSerialization dataWithJSONObject:j options:NSJSONWritingPrettyPrinted error:nil];
-    if (d) write_file_atomic(identity_path(), d.bytes, d.length);
+    idroid::anisette::IdentityRecord rec;
+    rec.device_id = device_id_;
+    memcpy(rec.hw.data(), hw_.data(), rec.hw.size());
+    rec.local_user_hash = local_user_hash_;
+    rec.store_guid = store_guid_;
+    rec.serial_number = serial_number_;
+    rec.routing_info = routing_info_;
+    (void)idroid::anisette::save_identity_record(state_dir_, rec);
   }
 
   void load_profiles_locked() {
@@ -1679,6 +1628,7 @@ class AuthState {
         auto p = apple_auth::Profile::import_file(
             apple_auth::ByteView(raw.data(), raw.size()), hw_, kProfileFilename);
         gsa_profile_ = std::make_unique<apple_auth::Profile>(std::move(p));
+        gsa_era_.mark_installed();
         logf("INIT   loaded saved GSA ADI profile (%zu bytes)", raw.size());
       } catch (const std::exception& e) {
         logf("WARN   saved GSA profile invalid (%s); will re-provision", e.what());
@@ -1691,6 +1641,7 @@ class AuthState {
         auto sp = apple_auth::Profile::import_file(
             apple_auth::ByteView(raw.data(), raw.size()), hw_, kProfileFilename);
         store_profile_ = std::make_unique<apple_auth::Profile>(std::move(sp));
+        store_era_.mark_installed();
         logf("INIT   loaded saved Store AMD profile (%zu bytes)", raw.size());
       } catch (const std::exception& e) {
         logf("WARN   saved Store AMD profile invalid (%s); will re-provision", e.what());
@@ -1699,25 +1650,27 @@ class AuthState {
     }
   }
 
-  NSDictionary<NSString*, NSString*>* gsa_headers_locked() const {
-    time_t now = time(nullptr);
-    std::string ctime = utc_iso8601(now);
-    return @{
-      @"User-Agent": [NSString stringWithUTF8String:kProvUserAgent],
-      @"Content-Type": @"application/x-www-form-urlencoded",
-      @"X-Mme-Device-Id": [NSString stringWithUTF8String:device_id_.c_str()],
-      @"X-Apple-I-MD-LU": [NSString stringWithUTF8String:local_user_hash_.c_str()],
-      @"X-MMe-Client-Info": [NSString stringWithUTF8String:kClientInfoGsa],
-      @"X-Apple-Client-App-Name": @"Setup",
-      @"X-Apple-I-Client-Time": [NSString stringWithUTF8String:ctime.c_str()],
-      @"X-Apple-I-TimeZone": @"UTC",
-      @"X-Apple-Locale": @"en_US",
-    };
+  // Immutable identity fields are populated once in init() before accept() starts,
+  // so provisioning calls build headers without holding mu_.
+  NSDictionary<NSString*, NSString*>* gsa_headers() const {
+    return idroid::anisette::build_gsa_provisioning_headers(
+        device_id_, local_user_hash_, serial_number_, time(nullptr));
   }
 
-  bool fetch_gsa_spim_locked(NSString** start_url_out, NSString** end_url_out,
-                             NSData** spim_out, std::string* err_out) {
-    auto hdrs = gsa_headers_locked();
+  struct ProvisionedGsa {
+    std::unique_ptr<apple_auth::Profile> profile;
+    std::vector<uint8_t> exported;
+    std::string routing_info;
+  };
+
+  struct ProvisionedStore {
+    std::unique_ptr<apple_auth::Profile> profile;
+    std::vector<uint8_t> exported;
+  };
+
+  bool fetch_gsa_spim(NSString** start_url_out, NSString** end_url_out,
+                      NSData** spim_out, std::string* err_out) const {
+    auto hdrs = gsa_headers();
     long st = 0;
     std::string herr;
 
@@ -1741,7 +1694,7 @@ class AuthState {
     }
 
     NSData* emptyReq = encode_xml_plist(@{@"Header": @{}, @"Request": @{}});
-    NSData* startData = sync_https_request(@"POST", startUrl, gsa_headers_locked(), emptyReq, &st, &herr);
+    NSData* startData = sync_https_request(@"POST", startUrl, gsa_headers(), emptyReq, &st, &herr);
     if (!startData || st != 200) {
       std::string msg = "midStartProvisioning failed: HTTP " + std::to_string(st) + " " + herr;
       logf("ERROR  %s", msg.c_str());
@@ -1763,12 +1716,12 @@ class AuthState {
     return true;
   }
 
-  bool provision_gsa_locked(std::string* err_out) {
+  std::optional<ProvisionedGsa> provision_gsa(std::string* err_out) const {
     logf("PROV   starting GSA Anisette provisioning...");
     NSString* startUrl = nil;
     NSString* endUrl = nil;
     NSData* spim = nil;
-    if (!fetch_gsa_spim_locked(&startUrl, &endUrl, &spim, err_out)) return false;
+    if (!fetch_gsa_spim(&startUrl, &endUrl, &spim, err_out)) return std::nullopt;
     logf("PROV   midStartProvisioning OK (spim=%lu bytes)", static_cast<unsigned long>(spim.length));
 
     std::unique_ptr<apple_auth::ProvisioningSession> ps;
@@ -1782,7 +1735,7 @@ class AuthState {
       std::string msg = std::string("ProvisioningSession init failed: ") + e.what();
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
 
     long st = 0;
@@ -1791,12 +1744,12 @@ class AuthState {
       @"Header": @{},
       @"Request": @{@"cpim": [NSString stringWithUTF8String:cpim_b64.c_str()]},
     });
-    NSData* finData = sync_https_request(@"POST", endUrl, gsa_headers_locked(), finReq, &st, &herr);
+    NSData* finData = sync_https_request(@"POST", endUrl, gsa_headers(), finReq, &st, &herr);
     if (!finData || st != 200) {
       std::string msg = "midFinishProvisioning failed: HTTP " + std::to_string(st) + " " + herr;
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
     NSDictionary* finDoc = parse_plist_dict(finData, &herr);
     NSDictionary* finResp = [finDoc[@"Response"] isKindOfClass:[NSDictionary class]] ? finDoc[@"Response"] : nil;
@@ -1808,7 +1761,7 @@ class AuthState {
                         " em=" + ([em UTF8String] ?: "");
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
     NSData* ptm = finResp ? extract_binary_field(finResp, @"ptm") : nil;
     NSData* tk = finResp ? extract_binary_field(finResp, @"tk") : nil;
@@ -1820,7 +1773,7 @@ class AuthState {
       std::string msg = "midFinishProvisioning missing ptm/tk";
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
 
     try {
@@ -1828,25 +1781,23 @@ class AuthState {
       memcpy(tk_blk.data(), tk.bytes, 16);
       auto prof = ps->finish(apple_auth::ByteView(static_cast<const uint8_t*>(ptm.bytes), ptm.length), tk_blk);
       auto exported = prof.export_file(hw_, kProfileFilename);
-      routing_info_ = (rinfoStr && rinfoStr.length > 0) ? [rinfoStr UTF8String] : kDefaultRinfo;
-      write_file_atomic(gsa_profile_path(), exported.data(), exported.size());
-      save_identity_locked();
-      gsa_profile_ = std::make_unique<apple_auth::Profile>(std::move(prof));
-      logf("PROV   GSA Anisette provisioned! rinfo=%s mid=%s",
-           routing_info_.c_str(), gsa_profile_->machine_id_header().c_str());
-      return true;
+      ProvisionedGsa out;
+      out.profile = std::make_unique<apple_auth::Profile>(std::move(prof));
+      out.exported.assign(exported.begin(), exported.end());
+      out.routing_info = (rinfoStr && rinfoStr.length > 0) ? [rinfoStr UTF8String] : kDefaultRinfo;
+      return out;
     } catch (const std::exception& e) {
       std::string msg = std::string("ProvisioningSession finish failed: ") + e.what();
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
   }
 
-  bool provision_store_locked(std::string* err_out) {
+  std::optional<ProvisionedStore> provision_store(std::string* err_out) const {
     logf("STORE  starting Store AMD provisioning...");
     NSData* spim = nil;
-    if (!fetch_gsa_spim_locked(nullptr, nullptr, &spim, err_out)) return false;
+    if (!fetch_gsa_spim(nullptr, nullptr, &spim, err_out)) return std::nullopt;
 
     std::unique_ptr<apple_auth::ProvisioningSession> ps;
     std::string cpim_b64;
@@ -1859,7 +1810,7 @@ class AuthState {
       std::string msg = std::string("Store ProvisioningSession init failed: ") + e.what();
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
 
     NSDictionary* storeHdrs = @{
@@ -1879,7 +1830,7 @@ class AuthState {
       std::string msg = "Store AMD finish failed: HTTP " + std::to_string(st) + " " + herr;
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
     NSDictionary* doc = parse_plist_dict(resp, &herr);
     NSData* si = doc ? extract_binary_field(doc, @"settingInfo") : nil;
@@ -1888,7 +1839,7 @@ class AuthState {
       std::string msg = "Store AMD finish missing settingInfo/transportKey";
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
 
     try {
@@ -1896,20 +1847,19 @@ class AuthState {
       memcpy(tk_blk.data(), tk.bytes, 16);
       auto prof = ps->finish(apple_auth::ByteView(static_cast<const uint8_t*>(si.bytes), si.length), tk_blk);
       auto exported = prof.export_file(hw_, kProfileFilename);
-      write_file_atomic(store_profile_path(), exported.data(), exported.size());
-      save_identity_locked();
-      store_profile_ = std::make_unique<apple_auth::Profile>(std::move(prof));
-      logf("STORE  Store AMD provisioned! (%zu bytes)", exported.size());
-      return true;
+      ProvisionedStore out;
+      out.profile = std::make_unique<apple_auth::Profile>(std::move(prof));
+      out.exported.assign(exported.begin(), exported.end());
+      return out;
     } catch (const std::exception& e) {
       std::string msg = std::string("Store ProvisioningSession finish failed: ") + e.what();
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
   }
 
-  bool prepare_sap_locked(std::string* err_out) {
+  std::optional<std::unique_ptr<apple_auth::SapSession>> prepare_sap(std::string* err_out) const {
     logf("SAP    initializing SAP-200 session...");
     long st = 0;
     std::string herr;
@@ -1920,7 +1870,7 @@ class AuthState {
       std::string msg = "Store bag fetch failed: HTTP " + std::to_string(st) + " " + herr;
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
     NSDictionary* bag = parse_plist_dict(bagData, &herr);
     NSString* certUrl = [bag[@"sign-sap-setup-cert"] isKindOfClass:[NSString class]] ? bag[@"sign-sap-setup-cert"] : nil;
@@ -1929,7 +1879,7 @@ class AuthState {
       std::string msg = "Store bag missing SAP URLs";
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
 
     NSData* certRespData = sync_https_request(@"GET", certUrl, hdrs, nil, &st, &herr);
@@ -1937,7 +1887,7 @@ class AuthState {
       std::string msg = "SAP cert fetch failed: HTTP " + std::to_string(st) + " " + herr;
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
     NSDictionary* certDoc = parse_plist_dict(certRespData, &herr);
     NSData* certBytes = certDoc ? extract_binary_field(certDoc, @"sign-sap-setup-cert") : nil;
@@ -1945,7 +1895,7 @@ class AuthState {
       std::string msg = "SAP cert plist missing sign-sap-setup-cert";
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
 
     try {
@@ -1964,7 +1914,7 @@ class AuthState {
         std::string msg = "SAP setup failed: HTTP " + std::to_string(st) + " " + herr;
         logf("ERROR  %s", msg.c_str());
         if (err_out) *err_out = msg;
-        return false;
+        return std::nullopt;
       }
       NSDictionary* setupDoc = parse_plist_dict(setupRespData, &herr);
       NSData* replyBuf = setupDoc ? extract_binary_field(setupDoc, @"sign-sap-setup-buffer") : nil;
@@ -1972,17 +1922,15 @@ class AuthState {
         std::string msg = "SAP setup missing sign-sap-setup-buffer";
         logf("ERROR  %s", msg.c_str());
         if (err_out) *err_out = msg;
-        return false;
+        return std::nullopt;
       }
       pending->finish(apple_auth::ByteView(static_cast<const uint8_t*>(replyBuf.bytes), replyBuf.length));
-      sap_ = std::move(pending);
-      logf("SAP    SAP-200 session ready!");
-      return true;
+      return pending;
     } catch (const std::exception& e) {
       std::string msg = std::string("SapSession failed: ") + e.what();
       logf("ERROR  %s", msg.c_str());
       if (err_out) *err_out = msg;
-      return false;
+      return std::nullopt;
     }
   }
 
@@ -2135,6 +2083,10 @@ class AuthState {
   }
 
   std::string state_dir_;
+  // Lock order: {gsa_prov_mu_, store_prov_mu_, sap_prov_mu_} -> mu_.
+  std::mutex gsa_prov_mu_;
+  std::mutex store_prov_mu_;
+  std::mutex sap_prov_mu_;
   std::mutex mu_;
   std::string device_id_;
   apple_auth::HardwareId hw_{};
@@ -2142,6 +2094,9 @@ class AuthState {
   std::string store_guid_;
   std::string serial_number_;
   std::string routing_info_;
+  idroid::anisette::EraTracker gsa_era_;
+  idroid::anisette::EraTracker store_era_;
+  idroid::anisette::EraTracker sap_era_;
   std::unique_ptr<apple_auth::Profile> gsa_profile_;
   std::unique_ptr<apple_auth::Profile> store_profile_;
   std::unordered_map<uint64_t, std::unique_ptr<apple_auth::Profile>> md_profiles_;
@@ -2211,8 +2166,11 @@ std::string query_param(const std::string& target, const std::string& key) {
   return "";
 }
 
+idroid::ClientLimiter g_client_limiter;
+
 void* handle_http_client(void* arg) {
   int fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  idroid::ClientSlot slot(g_client_limiter);
   @autoreleasepool {
     struct timeval tv{15, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -2276,6 +2234,13 @@ void* handle_http_client(void* arg) {
       req_body.assign(buf.begin() + hdr_end, buf.begin() + hdr_end + take);
     }
 
+    const std::string_view head(reinterpret_cast<const char*>(buf.data()), hdr_end);
+    if (!idroid::is_local_client_request(head)) {
+      write_json(fd, 403, "Forbidden", @{@"error": @"forbidden"});
+      close(fd);
+      return nullptr;
+    }
+
     if (method == "GET" && path == "/health") {
       write_json(fd, 200, "OK", g_state->health());
     } else if (method == "GET" && (path == "/" || path == "/v1/anisette" || path == "/anisette" || path == "/reprovision")) {
@@ -2300,7 +2265,7 @@ void* handle_http_client(void* arg) {
         write_json(fd, 503, "Service Unavailable",
                    @{@"error": [NSString stringWithUTF8String:err.c_str()]});
       }
-    } else if ((method == "POST" || method == "GET") && path == "/store/erase") {
+    } else if (method == "POST" && path == "/store/erase") {
       g_state->erase_store_amd();
       write_json(fd, 200, "OK", @{@"erased": @YES});
     } else if (method == "POST" && path == "/store/start") {
@@ -2345,7 +2310,7 @@ void* handle_http_client(void* arg) {
       } else {
         write_json(fd, 405, "Method Not Allowed", @{@"error": @"method not allowed"});
       }
-    } else if ((method == "POST" || method == "GET") && path == "/md/erase") {
+    } else if (method == "POST" && path == "/md/erase") {
       uint64_t dsid = strtoull(query_param(target, "dsid").c_str(), nullptr, 10);
       if (dsid == 0) {
         write_json(fd, 400, "Bad Request", @{@"error": @"missing dsid"});
@@ -2548,11 +2513,16 @@ int main(int argc, char** argv) {
         usleep(50000);
         continue;
       }
+      if (!g_client_limiter.try_acquire()) {
+        idroid::reject_busy_client_json(cfd);
+        continue;
+      }
       pthread_t th;
       if (pthread_create(&th, nullptr, handle_http_client,
                          reinterpret_cast<void*>(static_cast<intptr_t>(cfd))) == 0) {
         pthread_detach(th);
       } else {
+        g_client_limiter.release();
         close(cfd);
       }
     }
